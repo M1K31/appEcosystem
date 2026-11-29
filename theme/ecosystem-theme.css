@@ -78,7 +78,7 @@
   /* Semantic Theme Accents (HIG Soft Tones) */
   --color-accent: hsl(210, 100%, 52%);     /* iOS Dynamic System Blue */
   --color-success: hsl(120, 60%, 48%);     /* Soft System Green */
-  --color-error: hsl(0, 85%, 60%);         /* Soft System Red */
+  --color-error: hsl(0, 85%, 64%);         /* Soft System Red — lightened for >=4.5:1 as text on dark panel (4.84:1) */
   --color-warning: hsl(35, 100%, 55%);     /* Soft System Orange */
   --text-on-accent: hsl(0, 0%, 100%);      /* text over the (blue) accent */
 
@@ -110,12 +110,12 @@
 
   --text-primary: hsl(var(--color-hue-primary), 20%, 12%);
   --text-secondary: hsl(var(--color-hue-primary), 15%, 35%);
-  --text-tertiary: hsl(var(--color-hue-primary), 10%, 55%);
+  --text-tertiary: hsl(var(--color-hue-primary), 10%, 45%);  /* darkened for >=4.5:1 as text on light bg (4.60:1) */
 
   --border-panel: hsla(var(--color-hue-primary), 20%, 12%, 0.08);
   --border-input: hsla(var(--color-hue-primary), 20%, 12%, 0.12);
 
-  --color-accent: hsl(210, 100%, 50%);     /* iOS Classic Blue */
+  --color-accent: hsl(210, 100%, 42%);     /* iOS Classic Blue — darkened (~#0066D6) for >=4.5:1 as link text on light (4.68:1) */
   --color-success: hsl(120, 65%, 28%);     /* Classic Green — darkened for >=4.5:1 badge text on light */
   --color-error: hsl(0, 80%, 45%);         /* Classic Red */
   --color-warning: hsl(35, 100%, 30%);     /* Classic Orange — darkened for >=4.5:1 badge text on light */
@@ -231,14 +231,14 @@ a.button {
 
     --text-primary: hsl(var(--color-hue-primary), 20%, 12%);
     --text-secondary: hsl(var(--color-hue-primary), 15%, 35%);
-    --text-tertiary: hsl(var(--color-hue-primary), 10%, 55%);
+    --text-tertiary: hsl(var(--color-hue-primary), 10%, 45%);  /* darkened for >=4.5:1 as text on light bg (4.60:1) */
 
     --border-panel: hsla(var(--color-hue-primary), 20%, 12%, 0.08);
     --border-input: hsla(var(--color-hue-primary), 20%, 12%, 0.12);
 
     /* Keep these four identical to the [data-theme="light"] block above:
        the darker status colours are what give badge text >=4.5:1 on light. */
-    --color-accent: hsl(210, 100%, 50%);
+    --color-accent: hsl(210, 100%, 42%);  /* darkened (~#0066D6) for >=4.5:1 as link text on light (4.68:1) */
     --color-success: hsl(120, 65%, 28%);
     --color-error: hsl(0, 80%, 45%);
     --color-warning: hsl(35, 100%, 30%);
