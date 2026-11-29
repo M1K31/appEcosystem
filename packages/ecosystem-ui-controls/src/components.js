@@ -6,6 +6,8 @@ const {
     ACTION_CLASS_OPTIONS,
     DURATION_PRESETS,
     computeEffectivePolicyBanner,
+    normalizeNotice,
+    parseTimestamp,
     validateOverrideForm,
     computeFreezeButtonState,
     computeMicPillState,
@@ -19,6 +21,16 @@ function escapeHtml(value) {
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
+}
+
+// Markup for a persistent role="alert" failure line. Error text is escaped and
+// has already been through redactSecrets() via normalizeNotice().
+function renderFailureAlert(notice, extra = "") {
+    return `<div class="failure-alert" role="alert" data-role="failure"${extra}>
+        <span class="failure-label">Error</span>
+        <span class="failure-text">${escapeHtml(notice.message)}</span>
+        <button type="button" class="hig-btn" data-action="dismiss-failure">Dismiss</button>
+    </div>`;
 }
 
 /**
@@ -36,6 +48,8 @@ function createComponentClasses(BaseElement) {
             super();
             this._armed = false;
             this._armTimer = null;
+            this._failure = null;
+            this._retryFromFailure = false;
             this.attachShadow({ mode: "open" });
             this._onTriggerKeyDown = this._onTriggerKeyDown.bind(this);
         }
@@ -64,8 +78,36 @@ function createComponentClasses(BaseElement) {
             if (this.hasAttribute("frozen")) {
                 this._armed = false;
                 this._clearArmTimer();
+                // The hub confirmed the freeze: the failure no longer applies.
+                this._failure = null;
+                this._retryFromFailure = false;
             }
             this.render();
+        }
+
+        /**
+         * A Freeze request did not go through. Keep the control live as
+         * "Retry Freeze" and show a persistent role="alert" until the freeze is
+         * confirmed (frozen attribute) or the operator dismisses it.
+         */
+        reportFailure(message) {
+            this._failure = normalizeNotice({ kind: "error", message, action: "freeze" });
+            if (!this.hasAttribute("retry")) {
+                this._retryFromFailure = true;
+                this.setAttribute("retry", "true"); // re-renders via attributeChangedCallback
+            } else {
+                this.render();
+            }
+        }
+
+        clearFailure() {
+            this._failure = null;
+            if (this._retryFromFailure) {
+                this._retryFromFailure = false;
+                this.removeAttribute("retry");
+            } else {
+                this.render();
+            }
         }
 
         _clearArmTimer() {
@@ -120,6 +162,8 @@ function createComponentClasses(BaseElement) {
 
             this._armed = false;
             this._clearArmTimer();
+            // A new attempt starts clean so its own failure is announced afresh.
+            this._failure = null;
             this.render();
             this.dispatchEvent(
                 new CustomEvent("ecosystem-freeze-request", {
@@ -158,22 +202,42 @@ function createComponentClasses(BaseElement) {
                     ${renderIcon(vm.icon)}
                     <span>${escapeHtml(vm.label)}</span>
                 </button>
+                ${this._failure ? renderFailureAlert(this._failure) : ""}
             `;
             const btn = this.shadowRoot.querySelector('[data-action="freeze-trigger"]');
             if (btn) {
                 btn.addEventListener("click", () => this._handleClick());
+            }
+            const dismiss = this.shadowRoot.querySelector('[data-action="dismiss-failure"]');
+            if (dismiss) {
+                dismiss.addEventListener("click", () => this.clearFailure());
             }
         }
     }
 
     class EcosystemPolicyBar extends BaseElement {
         static get observedAttributes() {
-            return ["view-mode", "policy-state", "confirm-freeze-tap"];
+            return [
+                "view-mode",
+                "policy-state",
+                "confirm-freeze-tap",
+                "stale",
+                "last-ok-at",
+                "stale-after-ms",
+            ];
         }
 
         constructor() {
             super();
             this._policyState = null;
+            // Hub-reachability. `_stale` is the programmatic override of the
+            // `stale` attribute; `_lastOkAt` of `last-ok-at`.
+            this._stale = null;
+            this._lastOkAt = null;
+            this._staleTimer = null;
+            // Persistent failure line (e.g. a Freeze the hub never confirmed).
+            this._failure = null;
+            this._failureSeq = 0;
             this._tickTimer = null;
             this._expiryTimer = null;
             this._notifiedExpiryForGrant = null;
@@ -198,23 +262,135 @@ function createComponentClasses(BaseElement) {
 
         set policyState(nextState) {
             this._policyState = nextState && typeof nextState === "object" ? nextState : null;
+            this._clearConfirmedFreezeFailure();
             this._syncCountdownTimer();
             this.render();
         }
 
+        // ---- Hub reachability --------------------------------------------
+
+        get stale() {
+            if (this._stale !== null) return this._stale;
+            return this.hasAttribute("stale") && this.getAttribute("stale") !== "false";
+        }
+
+        set stale(value) {
+            this._stale = Boolean(value);
+            this.render();
+        }
+
+        get lastOkAt() {
+            if (this._lastOkAt !== null) return this._lastOkAt;
+            return parseTimestamp(this.getAttribute("last-ok-at"));
+        }
+
+        set lastOkAt(value) {
+            this._lastOkAt = parseTimestamp(value);
+            this._syncStaleTimer();
+            this.render();
+        }
+
+        /** True when the hub is unreachable: flagged, or no update within stale-after-ms. */
+        _isStale() {
+            if (this.stale) return true;
+            const afterMs = Number(this.getAttribute("stale-after-ms"));
+            const last = this.lastOkAt;
+            return Number.isFinite(afterMs) && afterMs > 0 && last != null && Date.now() - last > afterMs;
+        }
+
+        // Wake once at the moment "no update for stale-after-ms" becomes true,
+        // so a poll loop that silently dies still turns the bar to unreachable.
+        _syncStaleTimer() {
+            if (this._staleTimer) {
+                clearTimeout(this._staleTimer);
+                this._staleTimer = null;
+            }
+            const afterMs = Number(this.getAttribute("stale-after-ms"));
+            const last = this.lastOkAt;
+            if (!(afterMs > 0) || last == null || this.stale) return;
+            const wait = last + afterMs - Date.now();
+            if (wait > 0) {
+                this._staleTimer = setTimeout(() => {
+                    this._staleTimer = null;
+                    this.render();
+                }, Math.min(wait + 50, 2147483647));
+            }
+        }
+
+        /** A poll succeeded: take the new state, stamp the time, clear staleness. */
+        reportUpdate(nextState) {
+            this._stale = false;
+            this._lastOkAt = Date.now();
+            this._syncStaleTimer();
+            this.policyState = nextState;
+        }
+
+        /** A fetch/poll failed: stop presenting the last-good state as current. */
+        reportUnreachable() {
+            this._stale = true;
+            this._syncStaleTimer();
+            this.render();
+        }
+
+        // ---- Persistent action failures ----------------------------------
+
+        /**
+         * An action (Freeze, resume, restore, approve) did not complete. Renders
+         * a persistent role="alert" (no auto-dismiss) until cleared or dismissed.
+         * A failed Freeze also keeps the Freeze control live as "Retry Freeze".
+         */
+        reportFailure(message, opts = {}) {
+            this._failure = normalizeNotice({
+                kind: "error",
+                message,
+                action: opts.action,
+            });
+            this._failureSeq += 1;
+            this.render();
+        }
+
+        clearFailure() {
+            if (this._failure) {
+                this._failure = null;
+                this.render();
+            }
+        }
+
+        _clearConfirmedFreezeFailure() {
+            const st = this._policyState;
+            if (
+                this._failure &&
+                this._failure.action === "freeze" &&
+                st &&
+                (st.frozen || st.mode === "freeze") &&
+                st.freeze_confirmed !== false
+            ) {
+                this._failure = null;
+            }
+        }
+
         connectedCallback() {
             this._syncCountdownTimer();
+            this._syncStaleTimer();
             this.render();
         }
 
         disconnectedCallback() {
             this._stopCountdownTimer();
+            if (this._staleTimer) {
+                clearTimeout(this._staleTimer);
+                this._staleTimer = null;
+            }
         }
 
         attributeChangedCallback(name) {
             if (name === "policy-state") {
                 this._policyState = null;
+                this._clearConfirmedFreezeFailure();
                 this._syncCountdownTimer();
+            }
+            if (name === "stale" || name === "last-ok-at" || name === "stale-after-ms") {
+                this._syncStaleTimer();
             }
             this.render();
         }
@@ -263,7 +439,11 @@ function createComponentClasses(BaseElement) {
         render() {
             const viewMode = this.getAttribute("view-mode") === "ambient" ? "ambient" : "admin";
             const raw = this.policyState;
-            const vm = computeEffectivePolicyBanner(raw, { viewMode });
+            const vm = computeEffectivePolicyBanner(raw, {
+                viewMode,
+                stale: this._isStale(),
+                lastOkAt: this.lastOkAt,
+            });
 
             // Decide now, announce at the very end: a listener may synchronously
             // assign a new policyState, and that nested render must not be
@@ -279,12 +459,21 @@ function createComponentClasses(BaseElement) {
             }
 
             const showSync =
+                vm.stale ||
                 vm.effectiveState === "frozen" ||
                 vm.effectiveState === "restrictions_off_scoped" ||
                 vm.deviceSync.hasUnreachable;
 
+            // While the hub is unreachable the pill says so (and when we last
+            // heard from it) instead of reporting device sync we cannot verify.
+            const syncText = vm.stale
+                ? vm.effectiveState === "frozen"
+                    ? `${vm.staleText} · ${vm.deviceSync.summaryText}`
+                    : vm.staleText
+                : vm.deviceSync.summaryText;
+            const unreachable = vm.stale || vm.deviceSync.hasUnreachable;
             const syncHtml = showSync
-                ? `<span class="sync-pill" data-unreachable="${vm.deviceSync.hasUnreachable ? "true" : "false"}">${escapeHtml(vm.deviceSync.summaryText)}</span>`
+                ? `<span class="sync-pill" data-role="sync" data-unreachable="${unreachable ? "true" : "false"}">${escapeHtml(syncText)}</span>`
                 : "";
 
             const restoreBtn = vm.actions.canRestoreRestrictions
@@ -306,7 +495,14 @@ function createComponentClasses(BaseElement) {
 
             // An unconfirmed local freeze keeps a live Freeze control, labelled
             // as a retry, instead of the disabled "Ecosystem Frozen" state.
-            const retryAttr = vm.freezeUnconfirmed ? 'retry="true"' : "";
+            const retryAttr =
+                vm.freezeUnconfirmed || (this._failure && this._failure.action === "freeze")
+                    ? 'retry="true"'
+                    : "";
+
+            const failureHtml = this._failure
+                ? renderFailureAlert(this._failure, ` data-seq="${this._failureSeq}"`)
+                : "";
 
             const freezeBtn = vm.actions.canFreeze
                 ? `<ecosystem-freeze-button view-mode="${escapeHtml(viewMode)}" ${confirmTapAttr} ${retryAttr}></ecosystem-freeze-button>`
@@ -329,7 +525,7 @@ function createComponentClasses(BaseElement) {
                 return `
                 <style>${SHARED_STYLES}</style>
                 <div class="policy-bar" role="region" aria-label="Ecosystem Policy & Safety Status" data-state="${escapeHtml(vm.effectiveState)}">
-                    <div class="status-cluster" role="status" aria-live="polite">
+                    <div class="status-cluster" role="${vm.stale ? "alert" : "status"}" aria-live="${vm.stale ? "assertive" : "polite"}">
                         <span class="badge" data-severity="${escapeHtml(vm.severity)}">
                             ${renderIcon(vm.icon)}
                             <span>${escapeHtml(vm.badgeText)}</span>
@@ -346,6 +542,7 @@ function createComponentClasses(BaseElement) {
                         ${resumeBtn}
                         ${freezeBtn}
                     </div>
+                    ${failureHtml}
                 </div>
             `;
             };
@@ -398,6 +595,10 @@ function createComponentClasses(BaseElement) {
             onBtn('[data-action="restore"]', "ecosystem-restore-restrictions");
             onBtn('[data-action="manage"]', "ecosystem-manage-restrictions");
             onBtn('[data-action="resume"]', "ecosystem-resume-request");
+            const dismiss = this.shadowRoot.querySelector('[data-action="dismiss-failure"]');
+            if (dismiss) {
+                dismiss.addEventListener("click", () => this.clearFailure());
+            }
         }
     }
 
@@ -993,11 +1194,164 @@ function createComponentClasses(BaseElement) {
         }
     }
 
+    /**
+     * <ecosystem-notice-region>: the single live-region pair for a page.
+     *
+     *   role="status"  (polite)     transient confirmations; auto-clear.
+     *   role="alert"   (assertive)  failures; persistent until dismissed.
+     *
+     * Both regions are created once and patched in place, so assistive tech
+     * keeps tracking them. Never pass secrets: messages are run through
+     * redactSecrets() as a backstop, but secrets belong in a dialog, not here.
+     */
+    class EcosystemNoticeRegion extends BaseElement {
+        constructor() {
+            super();
+            this._status = null;
+            this._errors = [];
+            this._seq = 0;
+            this._statusTimer = null;
+            this._shell = false;
+            this.attachShadow({ mode: "open" });
+            this._onClick = this._onClick.bind(this);
+        }
+
+        connectedCallback() {
+            this._ensureShell();
+            this._paint();
+        }
+
+        disconnectedCallback() {
+            this._clearStatusTimer();
+        }
+
+        _clearStatusTimer() {
+            if (this._statusTimer) {
+                clearTimeout(this._statusTimer);
+                this._statusTimer = null;
+            }
+        }
+
+        _ensureShell() {
+            if (this._shell) return;
+            this._shell = true;
+            this.shadowRoot.innerHTML = `
+                <style>${SHARED_STYLES}</style>
+                <div class="notice-region">
+                    <div class="notice-status" data-role="status" role="status" aria-live="polite" aria-atomic="true"></div>
+                    <div class="notice-alerts" data-role="alerts" role="alert" aria-live="assertive" aria-atomic="false"></div>
+                </div>
+            `;
+            this.shadowRoot.addEventListener("click", this._onClick);
+        }
+
+        _onClick(ev) {
+            const target = ev && ev.target;
+            const el = target && typeof target.closest === "function" ? target.closest("[data-action]") : null;
+            if (!el || !el.dataset) return;
+            const id = Number(el.dataset.id);
+            const err = this._errors.find((e) => e.id === id);
+            if (el.dataset.action === "retry" && err) {
+                this.dispatchEvent(
+                    new CustomEvent("ecosystem-notice-retry", {
+                        bubbles: true,
+                        composed: true,
+                        detail: { id, action: err.action },
+                    })
+                );
+                // Keep the alert until the retried action reports success.
+            } else if (el.dataset.action === "dismiss") {
+                this.dismiss(id);
+            }
+        }
+
+        _paint() {
+            this._ensureShell();
+            const root = this.shadowRoot;
+            const statusEl = root.querySelector('[data-role="status"]');
+            const alertsEl = root.querySelector('[data-role="alerts"]');
+            if (statusEl) {
+                statusEl.innerHTML = this._status
+                    ? `<div class="notice" data-kind="status">${escapeHtml(this._status.message)}</div>`
+                    : "";
+            }
+            if (alertsEl) {
+                alertsEl.innerHTML = this._errors
+                    .map(
+                        (e) => `<div class="notice" data-kind="error" data-id="${e.id}">
+                            <span class="failure-label">Error</span>
+                            <span class="failure-text">${escapeHtml(e.message)}</span>
+                            ${e.retryable ? `<button type="button" class="hig-btn" data-action="retry" data-id="${e.id}">Retry</button>` : ""}
+                            <button type="button" class="hig-btn" data-action="dismiss" data-id="${e.id}">Dismiss</button>
+                        </div>`
+                    )
+                    .join("");
+            }
+        }
+
+        /** Transient confirmation (role="status"). Auto-clears. */
+        notify(message) {
+            const n = normalizeNotice({ kind: "status", message });
+            this._clearStatusTimer();
+            this._status = n.message ? n : null;
+            this._paint();
+            if (this._status) {
+                this._statusTimer = setTimeout(() => {
+                    this._statusTimer = null;
+                    this._status = null;
+                    this._paint();
+                }, n.autoDismissMs);
+            }
+        }
+
+        /**
+         * A failure (role="alert"). Persists until dismissed or cleared — there
+         * is deliberately no timeout. A repeat of the same failure replaces the
+         * earlier one so it is announced again instead of stacking.
+         */
+        reportFailure(message, opts = {}) {
+            const n = normalizeNotice({
+                kind: "error",
+                message,
+                action: opts.action,
+                retryable: opts.retryable === true,
+            });
+            if (!n.message) return null;
+            this._seq += 1;
+            const entry = { id: this._seq, message: n.message, action: n.action, retryable: n.retryable };
+            this._errors = this._errors
+                .filter((e) => !(e.message === entry.message && e.action === entry.action))
+                .concat(entry)
+                .slice(-5);
+            this._paint();
+            return entry.id;
+        }
+
+        dismiss(id) {
+            this._errors = this._errors.filter((e) => e.id !== id);
+            this._paint();
+            this.dispatchEvent(
+                new CustomEvent("ecosystem-notice-dismiss", { bubbles: true, composed: true, detail: { id } })
+            );
+        }
+
+        /** Clear failures for an action once it has succeeded (or all of them). */
+        clearFailures(action) {
+            this._errors = action ? this._errors.filter((e) => e.action !== action) : [];
+            this._paint();
+        }
+
+        get errorCount() {
+            return this._errors.length;
+        }
+    }
+
     return {
         EcosystemFreezeButton,
         EcosystemPolicyBar,
         EcosystemOverrideModal,
         EcosystemMicPill,
+        EcosystemNoticeRegion,
     };
 }
 
@@ -1019,6 +1373,7 @@ function registerEcosystemControls(env = {}) {
         ["ecosystem-policy-bar", "EcosystemPolicyBar"],
         ["ecosystem-override-modal", "EcosystemOverrideModal"],
         ["ecosystem-mic-pill", "EcosystemMicPill"],
+        ["ecosystem-notice-region", "EcosystemNoticeRegion"],
     ];
 
     for (const [tag, key] of definitions) {

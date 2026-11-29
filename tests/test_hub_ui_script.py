@@ -88,3 +88,112 @@ def test_filled_buttons_meet_text_contrast(ui_script):
         assert len(set(re.findall(rf"{name}:\s*(#[0-9a-fA-F]{{3,6}})", ui_script))) == 1
     assert re.search(r"\.btn\.primary\s*\{[^}]*background:\s*var\(--cp-fill-accent\)", ui_script)
     assert re.search(r"\.btn\.danger\s*\{[^}]*background:\s*var\(--cp-fill-danger\)", ui_script)
+
+
+# ---- failure visibility: unreachable hub and failed actions must be loud -----
+
+
+def _inline_script(html: str) -> str:
+    start = html.index("<script>\n    const bar")
+    return html[start + len("<script>"): html.index("</script>", start)]
+
+
+def test_inline_script_is_valid_javascript(ui_script, tmp_path):
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    path = tmp_path / "hub_ui.js"
+    path.write_text(_inline_script(ui_script), encoding="utf-8")
+    result = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_failed_poll_marks_the_hub_unreachable_instead_of_keeping_last_good(ui_script):
+    script = _inline_script(ui_script)
+    refresh = script[script.index("async function refreshOnce"): script.index("async function resolveApproval")]
+    # A successful policy poll stamps the bar; anything else must flag it blind.
+    assert "bar.reportUpdate(policy)" in refresh
+    assert "bar.reportUnreachable()" in refresh
+    # The poll helper swallows network errors itself, so a dead hub cannot
+    # leave the old state in place through an unhandled rejection.
+    assert "async function fetchJsonOrNull" in script
+    fetcher = script[script.index("async function fetchJsonOrNull"): script.index("let refreshing")]
+    assert "catch" in fetcher and "return null" in fetcher
+    # A throw inside the refresh also lands on the unreachable state.
+    wrapper = script[script.index("async function refreshAll"): script.index("async function refreshOnce")]
+    assert "bar.reportUnreachable()" in wrapper and "setFreshness(false)" in wrapper
+    # The page reports when it last heard from the hub.
+    assert "Hub unreachable · last update" in script
+    assert 'id="freshness"' in ui_script
+
+
+def test_cards_report_load_failure_with_retry_instead_of_loading_forever(ui_script):
+    script = _inline_script(ui_script)
+    for card, what in (
+        ("approvalsList", "pending approvals"),
+        ("capsList", "capabilities"),
+        ("servicesList", "registered services"),
+    ):
+        assert f'showCardError("{card}", "{what}")' in script
+    assert 'retry.textContent = "Retry"' in script
+    assert "Blue-team policy active" not in script, "empty-state jargon / all-clear default"
+
+
+def test_failures_use_one_persistent_alert_region_not_a_timed_toast(ui_script):
+    script = _inline_script(ui_script)
+    assert "<ecosystem-notice-region" in ui_script
+    # The old 6 s auto-hiding toast is gone for good.
+    assert "showToast" not in ui_script
+    assert 'id="toast"' not in ui_script
+    assert not re.search(r"setTimeout\([^)]*display\s*=\s*\"none\"", script)
+    assert "notices.reportFailure(" in script and "notices.notify(" in script
+    # Fallback when the bundle did not load: still an alert, never silent.
+    assert 'id="fallbackAlerts" role="alert"' in ui_script
+    assert 'id="safetyUnavailable"' in ui_script and 'role="alert"' in ui_script
+
+
+def test_freeze_failure_is_never_swallowed(ui_script):
+    script = _inline_script(ui_script)
+    handler = _handler(script, "ecosystem-freeze-request")
+    assert "bar.reportFailure(" in handler  # persistent alert + "Retry Freeze"
+    assert "action: \"freeze\"" in handler
+    # Network errors and non-2xx both take the failure path in one place.
+    post = script[script.index("async function postAction"): script.index("function activeStepUpPayload")]
+    assert "catch (_err)" in post
+    assert "describeFailure(label, {})" in post  # unreachable: outcome unconfirmed
+    assert "!r.ok" in post
+    assert "NOT" in script  # "was NOT confirmed/completed" wording
+
+
+def test_no_bare_response_json_can_throw_past_an_action(ui_script):
+    script = _inline_script(ui_script)
+    helper = script[script.index("async function readJson"): script.index("// POST and report outcome")]
+    assert "catch" in helper
+    action_code = script[script.index("async function postAction"):]
+    # Outside the passkey flows (which sit in their own try/catch) and the
+    # guarded readJson helper, no handler awaits a raw r.json().
+    outside_passkey = action_code[: action_code.index('document.getElementById("btnEnrollPasskey")')]
+    assert not re.search(r"await\s+\w+\.json\(\)", outside_passkey.replace("await r.json()", "", 1))
+
+
+def test_totp_secret_never_reaches_the_notice_channel(ui_script):
+    script = _inline_script(ui_script)
+    enrol = script[script.index('getElementById("btnEnrollTotp")'): script.index('getElementById("btnEnrollPasskey")')]
+    # The secret and otpauth URI are only ever written into the dialog's nodes.
+    for line in script.splitlines():
+        if ".secret" in line or "otpauth_uri" in line:
+            assert "textContent" in line and ("enrollSecret" in line or "enrollUri" in line), line
+    # Everything handed to notify()/reportFailure() is fixed text or a hub detail.
+    for call in re.findall(r"(?:notify|reportFailure)\(([^)]*)\)", enrol):
+        assert "res.data" not in call and "otpauth" not in call, call
+    # The secret lives in a dialog, not inside any live region.
+    dialog = ui_script[ui_script.index('<dialog id="enrollDialog"'): ui_script.index("</dialog>")]
+    assert "aria-live" not in dialog and 'role="alert"' not in dialog and 'role="status"' not in dialog
+    assert "I saved it" in dialog
+
+
+def test_unhandled_rejections_are_surfaced(ui_script):
+    assert 'addEventListener("unhandledrejection"' in ui_script
