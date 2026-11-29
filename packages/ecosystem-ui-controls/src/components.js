@@ -75,7 +75,7 @@ function createComponentClasses(BaseElement) {
         }
 
         attributeChangedCallback() {
-            if (this.hasAttribute("frozen")) {
+            if (this.hasAttribute("frozen") && this.getAttribute("frozen") !== "false") {
                 this._armed = false;
                 this._clearArmTimer();
                 // The hub confirmed the freeze: the failure no longer applies.
@@ -276,6 +276,8 @@ function createComponentClasses(BaseElement) {
 
         set stale(value) {
             this._stale = Boolean(value);
+            // Clearing explicit staleness must re-arm the dead-poll watchdog.
+            this._syncStaleTimer();
             this.render();
         }
 
@@ -357,7 +359,7 @@ function createComponentClasses(BaseElement) {
         }
 
         _clearConfirmedFreezeFailure() {
-            const st = this._policyState;
+            const st = this.policyState; // property- and attribute-supplied alike
             if (
                 this._failure &&
                 this._failure.action === "freeze" &&

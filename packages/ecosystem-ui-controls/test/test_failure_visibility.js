@@ -64,6 +64,8 @@ test("a held Freeze stays FROZEN while the hub is unreachable, flagged as possib
     assert.ok(vm.detailText.includes("Hub unreachable"));
     assert.ok(vm.detailText.includes("may be out of date"));
     assert.strictEqual(vm.actions.canResume, false, "cannot resume blind");
+    assert.strictEqual(vm.actions.canRestoreRestrictions, false);
+    assert.strictEqual(vm.actions.canFreeze, true, "someone may have resumed: Freeze stays available");
 });
 
 test("not stale: view-model is unchanged and carries stale=false", () => {
@@ -270,4 +272,45 @@ test("notice region: dismiss/retry events, de-duplication, and secret redaction"
     region.clearFailures();
     assert.strictEqual(region.errorCount, 0);
     assert.strictEqual(alertsEl.innerHTML, "");
+});
+
+test("stale frozen bar still renders a live Freeze control but no Resume", () => {
+    const bar = makeHarness().create("ecosystem-policy-bar");
+    bar.policyState = FROZEN;
+    bar.stale = true;
+    const html = bar.shadowRoot.innerHTML;
+    assert.ok(html.includes("FROZEN"));
+    assert.ok(html.includes("<ecosystem-freeze-button"));
+    assert.ok(!html.includes('data-action="resume"'));
+});
+
+test("clearing stale via the property re-arms the dead-poll watchdog", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: NOW });
+    const bar = makeHarness().create("ecosystem-policy-bar");
+    bar.setAttribute("stale-after-ms", "20000");
+    bar.reportUpdate(NORMAL);
+    bar.reportUnreachable();
+    bar.stale = false;
+    assert.ok(bar.shadowRoot.innerHTML.includes("RESTRICTIONS: ON"));
+    t.mock.timers.tick(21000);
+    assert.ok(bar.shadowRoot.innerHTML.includes("STATUS: UNKNOWN"));
+    bar.disconnectedCallback();
+});
+
+test("a confirmed frozen policy-state ATTRIBUTE clears the earlier freeze failure", () => {
+    const bar = makeHarness().create("ecosystem-policy-bar");
+    bar.setAttribute("policy-state", JSON.stringify(NORMAL));
+    bar.reportFailure("Freeze was NOT confirmed", { action: "freeze" });
+    assert.ok(bar.shadowRoot.innerHTML.includes('data-role="failure"'));
+    bar.setAttribute("policy-state", JSON.stringify(FROZEN));
+    assert.ok(!bar.shadowRoot.innerHTML.includes('data-role="failure"'));
+});
+
+test("freeze button: frozen=\"false\" is not a confirmed freeze and keeps the failure", () => {
+    const btn = makeHarness().create("ecosystem-freeze-button");
+    btn.setAttribute("frozen", "false");
+    btn.reportFailure("Freeze was NOT confirmed");
+    const html = btn.shadowRoot.innerHTML;
+    assert.ok(html.includes('data-role="failure"'));
+    assert.ok(html.includes("Retry Freeze"));
 });

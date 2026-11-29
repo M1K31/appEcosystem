@@ -18,18 +18,26 @@ Zero-dependency, Apple Human Interface Guidelines (HIG) compliant Web Components
 6. **Failures Are Loud:** A failed Freeze/resume/approve/action is reported with `reportFailure(message, {action})` on `<ecosystem-policy-bar>`, `<ecosystem-freeze-button>` or `<ecosystem-notice-region>`. It renders a persistent `role="alert"` (no timeout) and keeps Freeze in its "Retry Freeze" state until the hub confirms. Messages are run through `redactSecrets()`; never route secrets (e.g. a TOTP seed) through notices — use a dialog. `describeActionFailure(label, {status, detail})` builds the standard "… was NOT confirmed/completed" text.
 
 ```js
-// Host poll loop
-try { bar.reportUpdate(await (await fetch("/policy/state")).json()); }
-catch { bar.reportUnreachable(); }
+// Host poll loop: only a 2xx with a JSON object counts as an update.
+try {
+  const r = await fetch("/policy/state");
+  const state = r.ok ? await r.json() : null;
+  if (state && typeof state === "object") bar.reportUpdate(state);
+  else bar.reportUnreachable();
+} catch { bar.reportUnreachable(); }
 
-// Host Freeze handler
+// Host Freeze handler: clear the failure only once the hub confirms.
 bar.addEventListener("ecosystem-freeze-request", async () => {
+  const unconfirmed = (status) => bar.reportFailure(
+    EcosystemUIControls.describeActionFailure("Freeze", { status }), { action: "freeze" });
   try {
     const r = await fetch("/policy/freeze", { method: "POST" });
-    if (!r.ok) throw Object.assign(new Error(), { status: r.status });
-    bar.clearFailure();
-  } catch (e) {
-    bar.reportFailure(EcosystemUIControls.describeActionFailure("Freeze", { status: e.status }), { action: "freeze" });
+    if (!r.ok) return unconfirmed(r.status);
+    const body = await r.json().catch(() => null); // proxy page / truncated reply
+    if (!body || typeof body !== "object") return unconfirmed();
+    bar.clearFailure(); // then let your poll loop pick up the frozen state
+  } catch {
+    unconfirmed();
   }
 });
 ```

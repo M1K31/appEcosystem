@@ -170,13 +170,41 @@ def test_freeze_failure_is_never_swallowed(ui_script):
 
 def test_no_bare_response_json_can_throw_past_an_action(ui_script):
     script = _inline_script(ui_script)
-    helper = script[script.index("async function readJson"): script.index("// POST and report outcome")]
+    helper = script[script.index("async function requestJson"): script.index("// POST and report outcome")]
     assert "catch" in helper
     action_code = script[script.index("async function postAction"):]
     # Outside the passkey flows (which sit in their own try/catch) and the
-    # guarded readJson helper, no handler awaits a raw r.json().
+    # guarded requestJson helper, no handler awaits a raw r.json().
     outside_passkey = action_code[: action_code.index('document.getElementById("btnEnrollPasskey")')]
-    assert not re.search(r"await\s+\w+\.json\(\)", outside_passkey.replace("await r.json()", "", 1))
+    assert not re.search(r"await\s+\w+\.json\(\)", outside_passkey)
+
+
+def test_unreadable_2xx_is_unconfirmed_not_success(ui_script):
+    script = _inline_script(ui_script)
+    post = script[script.index("async function postAction"): script.index("function activeStepUpPayload")]
+    # A 200 whose body is not valid JSON (proxy login page, truncated reply)
+    # must report "NOT confirmed" and return ok:false, never ok:true.
+    assert "!res.data || typeof res.data !== \"object\"" in post
+    assert "NOT confirmed: the hub sent a reply that could not be read" in post
+    assert post.index("could not be read") < post.index("return { ok: true")
+
+
+def test_success_clears_that_actions_earlier_failure(ui_script):
+    script = _inline_script(ui_script)
+    post = script[script.index("async function postAction"): script.index("function activeStepUpPayload")]
+    assert "notices.clearFailures(o.action)" in post
+    assert post.index("clearFailures") > post.index("could not be read")
+
+
+def test_every_request_has_a_deadline_so_a_stall_cannot_wedge_refresh(ui_script):
+    script = _inline_script(ui_script)
+    helper = script[script.index("async function requestJson"): script.index("// POST and report outcome")]
+    assert "AbortController" in helper and "signal: ctl.signal" in helper
+    assert "setTimeout(() => ctl.abort()" in helper and "clearTimeout(timer)" in helper
+    # The deadline covers reading the body, and polling/actions both use it.
+    assert helper.index("await r.json()") < helper.index("clearTimeout(timer)")
+    assert "requestJson(url)" in script[script.index("async function fetchJsonOrNull"):]
+    assert "requestJson(url, {" in script[script.index("async function postAction"):]
 
 
 def test_totp_secret_never_reaches_the_notice_channel(ui_script):

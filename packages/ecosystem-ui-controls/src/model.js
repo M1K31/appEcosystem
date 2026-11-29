@@ -402,7 +402,14 @@ function applyStaleness(vm, opts) {
             staleText,
             lastOkText,
             detailText: `${vm.detailText} · ${staleText} — freeze state may be out of date`,
-            actions: Object.assign({}, vm.actions, { canResume: false, canRestoreRestrictions: false }),
+            // Another operator may have resumed since the last update, and this
+            // page cannot see it: keep Freeze available (re-freezing is safe and
+            // idempotent) but never offer Resume/Restore on stale information.
+            actions: Object.assign({}, vm.actions, {
+                canFreeze: true,
+                canResume: false,
+                canRestoreRestrictions: false,
+            }),
         });
     }
     return Object.assign({}, vm, {

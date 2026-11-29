@@ -1036,36 +1036,62 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       reportFailure("An action failed unexpectedly and may not have completed. Check the hub and try again.");
     });
 
-    async function readJson(r) {
+    // Every request has a deadline that also covers reading the body, so one
+    // stalled response can never wedge polling or leave an action pending.
+    const REQUEST_DEADLINE_MS = 8000;
+    async function requestJson(url, init) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), REQUEST_DEADLINE_MS);
       try {
-        return await r.json();
-      } catch (_err) {
-        return {};
+        const r = await fetch(url, Object.assign({}, init || {}, { signal: ctl.signal }));
+        let data = null; // null = body was not valid JSON
+        try {
+          data = await r.json();
+        } catch (err) {
+          if (ctl.signal.aborted) {
+            throw err; // timed out mid-body: treat like a network failure
+          }
+        }
+        return { r, data };
+      } finally {
+        clearTimeout(timer);
       }
     }
 
     // POST and report outcome. Always resolves {ok, data}; on failure the
     // alert has already been raised (via opts.onFailure or the notice region).
+    // A 2xx whose body is not valid JSON is NOT a confirmation (a proxy login
+    // page, a truncated reply): it is reported as unconfirmed.
     async function postAction(label, url, body, opts) {
       const o = opts || {};
-      let r;
+      const fail = (message) => (o.onFailure || reportFailure)(message, { action: o.action });
+      let res;
       try {
-        r = await fetch(url, {
+        res = await requestJson(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
         });
       } catch (_err) {
-        (o.onFailure || reportFailure)(describeFailure(label, {}), { action: o.action });
+        fail(describeFailure(label, {}));
         return { ok: false, data: {} };
       }
-      const data = await readJson(r);
+      const r = res.r;
       if (!r.ok) {
+        const data = res.data && typeof res.data === "object" ? res.data : {};
         const detail = typeof data.detail === "string" && data.detail ? data.detail : (o.hint || "");
-        (o.onFailure || reportFailure)(describeFailure(label, { status: r.status, detail }), { action: o.action });
+        fail(describeFailure(label, { status: r.status, detail }));
         return { ok: false, data };
       }
-      return { ok: true, data };
+      if (!res.data || typeof res.data !== "object") {
+        fail(label + " was NOT confirmed: the hub sent a reply that could not be read.");
+        return { ok: false, data: {} };
+      }
+      // Confirmed: an earlier failure of this same action no longer applies.
+      if (noticesLoaded && o.action) {
+        notices.clearFailures(o.action);
+      }
+      return { ok: true, data: res.data };
     }
 
     function activeStepUpPayload(extra = {}) {
@@ -1144,11 +1170,8 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
 
     async function fetchJsonOrNull(url) {
       try {
-        const r = await fetch(url);
-        if (!r.ok) {
-          return null;
-        }
-        return await r.json();
+        const res = await requestJson(url);
+        return res.r.ok ? res.data : null;
       } catch (_err) {
         return null;
       }
