@@ -44,4 +44,4 @@ bar.addEventListener("ecosystem-freeze-request", async () => {
 
 ## Development
 
-The library supports Node >= 18. Running the test suite (`npm test`) needs Node >= 20.4, because the tests mock timers and `Date` with `node:test` MockTimers; `npm test` checks this and says so up front. CI runs Node 20.
+The library supports Node >= 18. Running the test suite (`npm test`) needs Node >= 20.11 (or >= 21.2), because the tests mock timers and `Date` with `node:test` MockTimers; `npm test` checks this and says so up front. CI runs Node 20.
