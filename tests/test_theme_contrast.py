@@ -110,6 +110,26 @@ def test_text_tokens_meet_aa_contrast(css, scope_name, selector_re):
         )
 
 
+def test_compat_light_file_meets_aa_contrast():
+    """`ecosystem-theme-light.css` is a published entry point (listed in
+    theme/package.json's `files`) that clients import directly on :root. It is
+    not produced by the sync script, so it must carry the same AA-corrected
+    light tokens as [data-theme="light"] or it will override them when loaded
+    after the main theme."""
+    compat = THEME_FILE.parent / "ecosystem-theme-light.css"
+    decls = _declarations(_scope_body(compat.read_text(encoding="utf-8"), r":root\s*\{"))
+    hue = int(float(decls.get("--color-hue-primary", DEFAULT_HUE)))
+    surfaces = {surf: _hsl_to_rgb(decls[surf], hue) for surf in SURFACES}
+    for token in TEXT_TOKENS:
+        assert token in decls, f"[compat-light] missing {token}"
+        fg = _hsl_to_rgb(decls[token], hue)
+        worst = min(_contrast(fg, bg) for bg in surfaces.values())
+        assert worst >= AA_NORMAL, (
+            f"[compat-light] {token} = {decls[token]} has {worst:.2f}:1 "
+            f"(needs >= {AA_NORMAL}:1 against bg-main/bg-panel)"
+        )
+
+
 def test_os_light_block_matches_explicit_light(css):
     """The prefers-color-scheme:light auto block must stay in sync with the
     explicit [data-theme="light"] scope, so OS-light users get the same

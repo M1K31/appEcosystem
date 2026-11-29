@@ -198,7 +198,10 @@ a {
 }
 
 a:hover {
-  filter: brightness(1.2);
+  /* Underline, not brightness(): brightening the dark light-theme accent
+     drops link text below 4.5:1 (WCAG 1.4.3 covers the hover state). An
+     underline keeps the AA-compliant colour in every theme. */
+  text-decoration: underline;
 }
 
 /* === ACCESSIBILITY: KEYBOARD FOCUS (WCAG 2.4.7) === */
