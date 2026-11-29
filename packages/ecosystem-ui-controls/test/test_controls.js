@@ -220,11 +220,12 @@ test("Custom elements register and render Shadow DOM HTML cleanly (including bro
     const { FakeElement, defined, registry: fakeRegistry } = makeHarness();
 
     registerEcosystemControls({ customElements: fakeRegistry, HTMLElement: FakeElement });
-    assert.strictEqual(defined.size, 4);
+    assert.strictEqual(defined.size, 5);
     assert.ok(defined.has("ecosystem-policy-bar"));
     assert.ok(defined.has("ecosystem-override-modal"));
     assert.ok(defined.has("ecosystem-freeze-button"));
     assert.ok(defined.has("ecosystem-mic-pill"));
+    assert.ok(defined.has("ecosystem-notice-region"));
 
     const BarCtor = defined.get("ecosystem-policy-bar");
     const bar = new BarCtor();

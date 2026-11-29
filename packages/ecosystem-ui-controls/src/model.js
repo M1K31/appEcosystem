@@ -132,7 +132,7 @@ function summarizeScope(scope) {
  * @param {object|null} rawState  null/non-object yields the "unknown" view-model
  * @param {{viewMode?: "admin"|"ambient", nowMs?: number}} [opts]
  */
-function computeEffectivePolicyBanner(rawState, opts = {}) {
+function computeFreshPolicyBanner(rawState, opts = {}) {
     const viewMode = opts.viewMode === "ambient" ? "ambient" : "admin";
 
     // No usable snapshot yet (first paint, or an unparseable payload). Do NOT
@@ -341,6 +341,176 @@ function computeEffectivePolicyBanner(rawState, opts = {}) {
             canRestoreRestrictions: false,
         },
     };
+}
+
+// ---- Staleness / hub-unreachable ------------------------------------------
+
+/** Epoch ms from a number (epoch ms) or ISO string; null when unusable. */
+function parseTimestamp(value) {
+    if (value == null || value === "" || typeof value === "boolean") {
+        return null;
+    }
+    // Attributes arrive as strings, so accept epoch-ms digits as well as ISO.
+    const text = typeof value === "string" ? value.trim() : value;
+    const ms =
+        typeof text === "number"
+            ? text
+            : /^\d{10,}$/.test(text)
+                ? Number(text)
+                : Date.parse(String(text));
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/** Local wall-clock "HH:MM" (24h) for a timestamp, or null. */
+function formatClockTime(value) {
+    const ms = parseTimestamp(value);
+    if (ms == null) {
+        return null;
+    }
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * Text for the hub-unreachable indicator, e.g.
+ * "Hub unreachable · last update 14:32" or "Hub unreachable · no update received yet".
+ */
+function describeStaleness(lastOkAt) {
+    const t = formatClockTime(lastOkAt);
+    return `Hub unreachable · ${t ? `last update ${t}` : "no update received yet"}`;
+}
+
+/**
+ * Overlay "the hub cannot be reached" onto a freshly computed banner.
+ *
+ * While blind the bar must never keep presenting last-good state as current:
+ *  - A held Freeze stays FROZEN (the fail-safe state; hiding it would be worse)
+ *    but is labelled as possibly out of date.
+ *  - Anything else becomes the "unknown" state: restrictions are treated as
+ *    enforced, only Freeze remains available, and nothing that depends on
+ *    knowing the hub's state (resume / manage / restore) is offered.
+ */
+function applyStaleness(vm, opts) {
+    const lastOkText = formatClockTime(opts.lastOkAt);
+    if (!opts.stale) {
+        return Object.assign({}, vm, { stale: false, staleText: null, lastOkText });
+    }
+    const staleText = describeStaleness(opts.lastOkAt);
+    if (vm.effectiveState === "frozen") {
+        return Object.assign({}, vm, {
+            stale: true,
+            staleText,
+            lastOkText,
+            detailText: `${vm.detailText} · ${staleText} — freeze state may be out of date`,
+            // Another operator may have resumed since the last update, and this
+            // page cannot see it: keep Freeze available (re-freezing is safe and
+            // idempotent) but never offer Resume/Restore on stale information.
+            actions: Object.assign({}, vm.actions, {
+                canFreeze: true,
+                canResume: false,
+                canRestoreRestrictions: false,
+            }),
+        });
+    }
+    return Object.assign({}, vm, {
+        effectiveState: "unknown",
+        severity: "warning",
+        icon: "lock-shield",
+        badgeText: "STATUS: UNKNOWN",
+        headline: "Live policy state unavailable",
+        detailText: `${staleText}. The last state received is not shown as current — treat restrictions as enforced. Freeze remains available.`,
+        modeLabel: null,
+        countdownText: null,
+        remainingMs: null,
+        scopeText: null,
+        overrideSuspended: false,
+        overrideExpired: false,
+        stale: true,
+        staleText,
+        lastOkText,
+        actions: {
+            canFreeze: true,
+            canResume: false,
+            canManageRestrictions: false,
+            canRestoreRestrictions: false,
+        },
+    });
+}
+
+/**
+ * @param {object|null} rawState  null/non-object yields the "unknown" view-model
+ * @param {{viewMode?: "admin"|"ambient", nowMs?: number, stale?: boolean,
+ *          lastOkAt?: number|string}} [opts]
+ *   stale:    the last fetch/poll failed (or went quiet) — render unreachable.
+ *   lastOkAt: when the last successful update arrived (epoch ms or ISO).
+ */
+function computeEffectivePolicyBanner(rawState, opts = {}) {
+    return applyStaleness(computeFreshPolicyBanner(rawState, opts), opts);
+}
+
+// ---- Notices: one live-region pair (status / alert) ------------------------
+
+const SECRET_PATTERNS = Object.freeze([
+    [/otpauth:\/\/\S+/gi, "[redacted]"],
+    [/\bBearer\s+[A-Za-z0-9._~+\/=-]+/gi, "Bearer [redacted]"],
+    [
+        /\b(secret|token|password|passcode|api[_-]?key|credential|authorization|totp[_-]?code|step[_-]?up[_-]?token)\b(\s*[:=]\s*)\S+/gi,
+        "$1$2[redacted]",
+    ],
+    // Base32 TOTP seeds and long opaque tokens.
+    [/\b[A-Z2-7]{16,}={0,6}(?![A-Za-z0-9])/g, "[redacted]"],
+    [/\b[A-Za-z0-9_-]{32,}\b/g, "[redacted]"],
+]);
+
+/** Scrub secret-looking material so it can never reach a toast or alert. */
+function redactSecrets(text) {
+    let out = String(text == null ? "" : text);
+    for (const [re, repl] of SECRET_PATTERNS) {
+        out = out.replace(re, repl);
+    }
+    return out;
+}
+
+const NOTICE_MAX_LENGTH = 400;
+const STATUS_AUTO_DISMISS_MS = 6000;
+
+/**
+ * Normalise a notice for the live-region pair.
+ *  - kind "status": transient, role=status / polite, may auto-clear.
+ *  - kind "error":  persistent, role=alert / assertive, NEVER auto-dismissed.
+ */
+function normalizeNotice(input = {}) {
+    const kind = input.kind === "error" ? "error" : "status";
+    let message = redactSecrets(input.message).replace(/\s+/g, " ").trim();
+    if (message.length > NOTICE_MAX_LENGTH) {
+        message = `${message.slice(0, NOTICE_MAX_LENGTH - 1)}…`;
+    }
+    const persistent = kind === "error";
+    return {
+        kind,
+        message,
+        role: persistent ? "alert" : "status",
+        live: persistent ? "assertive" : "polite",
+        persistent,
+        autoDismissMs: persistent ? null : STATUS_AUTO_DISMISS_MS,
+        action: input.action ? String(input.action) : null,
+        retryable: persistent && input.retryable === true,
+    };
+}
+
+/**
+ * Plain-language failure text for a privileged action (Freeze, approve, …).
+ * Always says the action did NOT happen, and distinguishes "hub could not be
+ * reached" (outcome unknown) from "hub refused it".
+ */
+function describeActionFailure(label, details = {}) {
+    const what = String(label || "Action");
+    const status = Number.isFinite(details.status) ? details.status : null;
+    const detail = typeof details.detail === "string" && details.detail ? redactSecrets(details.detail).replace(/\s+/g, " ").trim() : "";
+    if (status == null) {
+        return `${what} was NOT confirmed: the hub could not be reached. Check the connection and try again.`;
+    }
+    return `${what} was NOT completed: ${detail || `the hub refused the request (HTTP ${status})`}.`.replace(/\.\.$/, ".");
 }
 
 /**
@@ -574,6 +744,12 @@ module.exports = {
     summarizeDeviceSync,
     summarizeScope,
     computeEffectivePolicyBanner,
+    parseTimestamp,
+    formatClockTime,
+    describeStaleness,
+    redactSecrets,
+    normalizeNotice,
+    describeActionFailure,
     validateOverrideForm,
     computeFreezeButtonState,
     computeMicPillState,
