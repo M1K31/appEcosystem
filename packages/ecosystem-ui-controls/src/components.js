@@ -80,7 +80,14 @@ function createComponentClasses(BaseElement) {
                 this._clearArmTimer();
                 // The hub confirmed the freeze: the failure no longer applies.
                 this._failure = null;
+                // Drop a retry label that failure handling added; a retry the
+                // caller set themselves stays theirs.
+                const ownedRetry = this._retryFromFailure;
                 this._retryFromFailure = false;
+                if (ownedRetry && this.hasAttribute("retry")) {
+                    this.removeAttribute("retry"); // re-enters here, then renders
+                    return;
+                }
             }
             this.render();
         }

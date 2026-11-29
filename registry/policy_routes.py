@@ -1177,6 +1177,10 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       }
     }
 
+    // Approvals with a request in flight. Rows are rebuilt on every poll, so
+    // the guard lives here rather than on the buttons.
+    const resolvingApprovals = new Set();
+
     let refreshing = false;
     async function refreshAll() {
       if (refreshing) {
@@ -1227,6 +1231,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         for (const ap of approvals) {
           const row = document.createElement("div");
           row.className = "item";
+          row.dataset.approvalId = String(ap.approval_id);
           const info = document.createElement("div");
           const title = document.createElement("strong");
           title.textContent = `${ap.action} (${ap.action_class})`;
@@ -1248,16 +1253,24 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           btnDeny.className = "btn danger";
           btnDeny.textContent = "Deny";
           btnDeny.setAttribute("aria-label", `Deny ${ap.action} from ${ap.actor}`);
+          const approvalId = String(ap.approval_id);
           const resolve = (verb) => async () => {
-            btnApprove.disabled = true;
-            btnDeny.disabled = true;
+            if (resolvingApprovals.has(approvalId)) {
+              return;
+            }
+            resolvingApprovals.add(approvalId);
+            syncApprovalButtons(approvalId);
             try {
               await resolveApproval(ap, verb);
             } finally {
-              btnApprove.disabled = false;
-              btnDeny.disabled = false;
+              resolvingApprovals.delete(approvalId);
+              syncApprovalButtons(approvalId);
             }
           };
+          if (resolvingApprovals.has(approvalId)) {
+            btnApprove.disabled = true;
+            btnDeny.disabled = true;
+          }
           btnApprove.onclick = resolve("approve");
           btnDeny.onclick = resolve("deny");
           actions.append(btnApprove, btnDeny);
@@ -1330,13 +1343,25 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       }
     }
 
+    function syncApprovalButtons(approvalId) {
+      const busy = resolvingApprovals.has(approvalId);
+      for (const row of document.querySelectorAll("#approvalsList .item")) {
+        if (row.dataset.approvalId === approvalId) {
+          for (const b of row.querySelectorAll("button")) {
+            b.disabled = busy;
+          }
+        }
+      }
+    }
+
     async function resolveApproval(ap, verb) {
       const label = (verb === "approve" ? "Approval of " : "Denial of ") + ap.action;
       const res = await postAction(
         label,
         `/approvals/${encodeURIComponent(ap.approval_id)}/${verb}`,
         activeStepUpPayload(),
-        { action: "approval", hint: "Step-up TOTP or Passkey verification required" }
+        // One key per approval: approving B must not clear A's failure.
+        { action: "approval:" + ap.approval_id, hint: "Step-up TOTP or Passkey verification required" }
       );
       if (!res.ok) {
         return;

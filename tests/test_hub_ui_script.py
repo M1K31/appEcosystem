@@ -225,3 +225,22 @@ def test_totp_secret_never_reaches_the_notice_channel(ui_script):
 
 def test_unhandled_rejections_are_surfaced(ui_script):
     assert 'addEventListener("unhandledrejection"' in ui_script
+
+
+def test_approval_failures_are_keyed_per_approval(ui_script):
+    script = _inline_script(ui_script)
+    fn = script[script.index("async function resolveApproval"): script.index('bar.addEventListener("ecosystem-manage-restrictions"')]
+    # Approving B must not clear A's failure notice.
+    assert 'action: "approval:" + ap.approval_id' in fn
+
+
+def test_in_flight_approvals_stay_disabled_across_poll_rebuilds(ui_script):
+    script = _inline_script(ui_script)
+    # The in-flight set is declared before any code can poll, and rebuilt rows honour it.
+    assert script.index("const resolvingApprovals") < script.index("async function refreshAll")
+    rebuild = script[script.index("for (const ap of approvals)"): script.index('showCardError("approvalsList"')]
+    assert "resolvingApprovals.has(approvalId)" in rebuild
+    assert "btnApprove.disabled = true" in rebuild
+    assert "row.dataset.approvalId" in rebuild
+    # A second click while a request is pending is ignored.
+    assert "if (resolvingApprovals.has(approvalId)) {\n              return;" in rebuild

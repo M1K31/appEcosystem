@@ -314,3 +314,20 @@ test("freeze button: frozen=\"false\" is not a confirmed freeze and keeps the fa
     assert.ok(html.includes('data-role="failure"'));
     assert.ok(html.includes("Retry Freeze"));
 });
+
+test("freeze button: confirmed freeze removes the failure-owned retry label, keeps a caller-owned one", () => {
+    const h = makeHarness();
+    const owned = h.create("ecosystem-freeze-button");
+    owned.reportFailure("Freeze was NOT confirmed");
+    assert.ok(owned.hasAttribute("retry"));
+    owned.setAttribute("frozen", "true");
+    assert.ok(!owned.hasAttribute("retry"), "retry added by the failure is dropped");
+    owned.removeAttribute("frozen"); // Resume
+    assert.ok(!owned.shadowRoot.innerHTML.includes("Retry Freeze"));
+
+    const callerOwned = h.create("ecosystem-freeze-button");
+    callerOwned.setAttribute("retry", "true");
+    callerOwned.reportFailure("Freeze was NOT confirmed");
+    callerOwned.setAttribute("frozen", "true");
+    assert.ok(callerOwned.hasAttribute("retry"), "caller-supplied retry is preserved");
+});
