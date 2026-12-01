@@ -1574,7 +1574,13 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         if (res.status === 401) {
           err.message = "Step-up required: enter a fresh TOTP or Passkey code above, then run the action again.";
           err.dismiss = true;
-          err.afterDismiss = () => { totpInput.focus(); };
+          err.afterDismiss = () => {
+            // The dialog closes, so the inline error is gone: surface the step-up
+            // instruction in the notice region under the same per-approval key
+            // postAction uses, so a successful retry clears it. Keep TOTP focus.
+            reportFailure(err.message, { action: "approval:" + ap.approval_id });
+            totpInput.focus();
+          };
         }
         throw err;
       }

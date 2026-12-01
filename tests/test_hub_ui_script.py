@@ -137,6 +137,9 @@ def test_approval_failure_shows_inline_and_401_refocuses_totp(ui_script):
     assert "res.status === 401" in fn
     assert "err.dismiss = true" in fn
     assert "totpInput.focus()" in fn
+    # Because the dialog closes, the step-up instruction is surfaced in the notice
+    # region under the same per-approval key postAction uses (so a retry clears it).
+    assert 'reportFailure(err.message, { action: "approval:" + ap.approval_id })' in fn
     # Success is still only reported after the hub accepted the request.
     assert fn.index("res.ok") < fn.index("marked")
 
