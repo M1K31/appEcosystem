@@ -882,9 +882,29 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--cp-border);
       background: var(--cp-bg); color: var(--cp-text); font-size: 15px; width: 150px;
     }
-    .status-toast {
-      margin-top: 12px; padding: 10px 14px; border-radius: 10px;
-      font-size: 13px; background: rgba(0, 113, 227, 0.12); display: none;
+    #notices { display: block; margin-top: 12px; }
+    .fallback-alert {
+      margin-top: 12px; padding: 10px 14px; border-radius: 10px; font-size: 14px;
+      border: 1px solid var(--cp-fill-danger); border-left-width: 4px;
+      background: rgba(215, 0, 21, 0.12); color: var(--cp-text);
+      display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    }
+    .fallback-alert[hidden] { display: none; }
+    .freshness { font-size: 12px; color: var(--cp-muted); margin: 6px 0 0; }
+    .freshness[data-stale="true"] { color: var(--cp-text); font-weight: 600; }
+    .card-error {
+      display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+      font-size: 13px; color: var(--cp-text);
+    }
+    dialog.enroll-dialog {
+      max-width: min(520px, calc(100vw - 32px)); border-radius: 16px; padding: 20px 22px;
+      border: 1px solid var(--cp-border); background: var(--cp-card); color: var(--cp-text);
+    }
+    dialog.enroll-dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+    dialog.enroll-dialog code {
+      display: block; padding: 10px 12px; border-radius: 10px; margin: 6px 0 12px;
+      background: var(--cp-bg); border: 1px solid var(--cp-border);
+      font-size: 14px; overflow-wrap: anywhere; user-select: all;
     }
     .confirm-dialog {
       border: none; border-radius: 16px; padding: 0;
@@ -912,13 +932,38 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         <input id="totpCode" class="totp-input" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit TOTP" aria-label="6-digit TOTP step-up code" />
         <button id="btnEnrollTotp" class="btn" type="button">Setup 2FA</button>
         <button id="btnEnrollPasskey" class="btn" type="button" title="Enroll Touch ID, Face ID, or YubiKey passkey">Setup Passkey</button>
-        <button id="btnVerifyPasskey" class="btn btn-primary" type="button" title="Verify with hardware passkey for 5-minute step-up session">Verify Passkey</button>
+        <button id="btnVerifyPasskey" class="btn primary" type="button" title="Verify with hardware passkey for 5-minute step-up session">Verify Passkey</button>
       </div>
     </header>
 
-    <ecosystem-policy-bar id="policyBar" view-mode="admin"></ecosystem-policy-bar>
+    <!-- Shown when the safety-controls bundle did not load: never a silent page
+         with no Freeze button. -->
+    <div id="safetyUnavailable" class="fallback-alert" role="alert" hidden>
+      <strong>Safety controls unavailable.</strong>
+      <span>The policy bar and Freeze control did not load, so this page cannot show or change
+      the ecosystem's safety state. Reload; if it persists the UI bundle is missing or stale.</span>
+    </div>
+    <ecosystem-policy-bar id="policyBar" view-mode="admin" stale-after-ms="20000"></ecosystem-policy-bar>
+    <p id="freshness" class="freshness">Loading…</p>
     <ecosystem-override-modal id="overrideModal"></ecosystem-override-modal>
-    <div id="toast" class="status-toast" role="status" aria-live="polite"></div>
+    <!-- One live-region pair: role=status for transient confirmations, role=alert
+         for failures, which stay until dismissed. -->
+    <ecosystem-notice-region id="notices"></ecosystem-notice-region>
+    <div id="fallbackStatus" role="status" aria-live="polite" class="freshness"></div>
+    <div id="fallbackAlerts" role="alert"></div>
+    <dialog id="enrollDialog" class="enroll-dialog" aria-labelledby="enrollTitle">
+      <h2 id="enrollTitle" style="margin-top:0;font-size:18px;">Save your 2FA secret</h2>
+      <p class="item-meta">Add this secret to your authenticator app now. It is shown once and is
+      not announced or stored on this page.</p>
+      <div class="item-meta">Secret</div>
+      <code id="enrollSecret"></code>
+      <div class="item-meta">Setup link (otpauth)</div>
+      <code id="enrollUri"></code>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+        <button id="enrollCopy" class="btn" type="button">Copy secret</button>
+        <button id="enrollDone" class="btn primary" type="button">I saved it</button>
+      </div>
+    </dialog>
 
     <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
       <div class="confirm-card">
@@ -953,10 +998,126 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
   <script>
     const bar = document.getElementById("policyBar");
     const modal = document.getElementById("overrideModal");
-    const toast = document.getElementById("toast");
+    const notices = document.getElementById("notices");
     const totpInput = document.getElementById("totpCode");
+    const freshnessEl = document.getElementById("freshness");
+    const controlsLoaded = Boolean(
+      window.customElements && customElements.get("ecosystem-policy-bar") && typeof bar.reportUpdate === "function"
+    );
+    const noticesLoaded = Boolean(
+      window.customElements && customElements.get("ecosystem-notice-region") && typeof notices.reportFailure === "function"
+    );
+    if (!controlsLoaded) {
+      document.getElementById("safetyUnavailable").hidden = false;
+    }
     let cachedStepUpToken = "";
     let cachedStepUpExpiresAt = 0;
+
+    // ---- Notices: status (transient) vs alert (persistent) -----------------
+    // Never pass secrets here. Failures stay on screen until dismissed.
+    function failureText(msg) {
+      return typeof msg === "string" && msg ? msg : "The hub rejected the request.";
+    }
+    function fallbackAlert(msg) {
+      const row = document.createElement("div");
+      row.className = "fallback-alert";
+      const text = document.createElement("span");
+      text.textContent = "Error: " + msg;
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "btn";
+      dismiss.textContent = "Dismiss";
+      dismiss.onclick = () => row.remove();
+      row.append(text, dismiss);
+      document.getElementById("fallbackAlerts").appendChild(row);
+    }
+    function notify(msg) {
+      if (noticesLoaded) {
+        notices.notify(msg);
+      } else {
+        document.getElementById("fallbackStatus").textContent = msg;
+      }
+    }
+    function reportFailure(msg, opts) {
+      const text = failureText(msg);
+      if (noticesLoaded) {
+        notices.reportFailure(text, opts || {});
+      } else {
+        fallbackAlert(text);
+      }
+    }
+    function describeFailure(label, details) {
+      if (window.EcosystemUIControls && window.EcosystemUIControls.describeActionFailure) {
+        return window.EcosystemUIControls.describeActionFailure(label, details);
+      }
+      const status = details && Number.isFinite(details.status) ? details.status : null;
+      if (status == null) {
+        return label + " was NOT confirmed: the hub could not be reached.";
+      }
+      return label + " was NOT completed (HTTP " + status + ").";
+    }
+    // Safety net: a rejected promise nobody handled must never be silent.
+    window.addEventListener("unhandledrejection", () => {
+      reportFailure("An action failed unexpectedly and may not have completed. Check the hub and try again.");
+    });
+
+    // Every request has a deadline that also covers reading the body, so one
+    // stalled response can never wedge polling or leave an action pending.
+    const REQUEST_DEADLINE_MS = 8000;
+    async function requestJson(url, init) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), REQUEST_DEADLINE_MS);
+      try {
+        const r = await fetch(url, Object.assign({}, init || {}, { signal: ctl.signal }));
+        let data = null; // null = body was not valid JSON
+        try {
+          data = await r.json();
+        } catch (err) {
+          if (ctl.signal.aborted) {
+            throw err; // timed out mid-body: treat like a network failure
+          }
+        }
+        return { r, data };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // POST and report outcome. Always resolves {ok, data}; on failure the
+    // alert has already been raised (via opts.onFailure or the notice region).
+    // A 2xx whose body is not valid JSON is NOT a confirmation (a proxy login
+    // page, a truncated reply): it is reported as unconfirmed.
+    async function postAction(label, url, body, opts) {
+      const o = opts || {};
+      const fail = (message) => (o.onFailure || reportFailure)(message, { action: o.action });
+      let res;
+      try {
+        res = await requestJson(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+      } catch (_err) {
+        fail(describeFailure(label, {}));
+        return { ok: false, data: {} };
+      }
+      const r = res.r;
+      if (!r.ok) {
+        const data = res.data && typeof res.data === "object" ? res.data : {};
+        const detail = typeof data.detail === "string" && data.detail ? data.detail : (o.hint || "");
+        fail(describeFailure(label, { status: r.status, detail }));
+        return { ok: false, data };
+      }
+      if (!res.data || typeof res.data !== "object") {
+        fail(label + " was NOT confirmed: the hub sent a reply that could not be read.");
+        return { ok: false, data: {} };
+      }
+      // Confirmed: an earlier failure of this same action no longer applies.
+      if (noticesLoaded && o.action) {
+        notices.clearFailures(o.action);
+      }
+      return { ok: true, data: res.data };
+    }
 
     function activeStepUpPayload(extra = {}) {
       const payload = { ...extra };
@@ -984,10 +1145,23 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
     }
 
-    function showToast(msg) {
-      toast.textContent = msg;
-      toast.style.display = "block";
-      setTimeout(() => { toast.style.display = "none"; }, 6000);
+    // ---- Freshness / hub reachability -------------------------------------
+    function clock(ms, withSeconds) {
+      const d = new Date(ms);
+      const pad = (n) => String(n).padStart(2, "0");
+      return pad(d.getHours()) + ":" + pad(d.getMinutes()) + (withSeconds ? ":" + pad(d.getSeconds()) : "");
+    }
+    let lastHubOkAt = null;
+    function setFreshness(hubOk) {
+      if (hubOk) {
+        freshnessEl.dataset.stale = "false";
+        freshnessEl.textContent = "Updated " + clock(lastHubOkAt, true);
+      } else {
+        freshnessEl.dataset.stale = "true";
+        freshnessEl.textContent = lastHubOkAt
+          ? "Hub unreachable · last update " + clock(lastHubOkAt)
+          : "Hub unreachable · no update received yet";
+      }
     }
 
     // One shared, accessible confirmation dialog for consequential hub actions.
@@ -1109,27 +1283,99 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       });
     }
 
+    // A card whose data could not be loaded says so (with the time it last
+    // loaded) and offers Retry; it never keeps showing old rows as current.
+    const cardLastOk = {};
+    function markCardOk(id) {
+      cardLastOk[id] = Date.now();
+      document.getElementById(id).dataset.state = "ok";
+    }
+    function showCardError(id, what) {
+      const box = document.getElementById(id);
+      if (box.dataset.state === "error") {
+        return; // leave the Retry button (and any focus on it) alone
+      }
+      box.dataset.state = "error";
+      box.textContent = "";
+      const wrap = document.createElement("div");
+      wrap.className = "card-error";
+      const msg = document.createElement("span");
+      msg.textContent = "Could not load " + what + " — hub unreachable or returned an error"
+        + (cardLastOk[id] ? " (last loaded " + clock(cardLastOk[id]) + ")" : "") + ".";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn";
+      retry.textContent = "Retry";
+      retry.setAttribute("aria-label", "Retry loading " + what);
+      retry.onclick = () => refreshAll();
+      wrap.append(msg, retry);
+      box.appendChild(wrap);
+    }
+
+    async function fetchJsonOrNull(url) {
+      try {
+        const res = await requestJson(url);
+        return res.r.ok ? res.data : null;
+      } catch (_err) {
+        return null;
+      }
+    }
+
+    // Approvals with a request in flight. Rows are rebuilt on every poll, so
+    // the guard lives here rather than on the buttons.
+    const resolvingApprovals = new Set();
+
+    let refreshing = false;
     async function refreshAll() {
-      const [pRes, aRes, cRes, sRes, dRes] = await Promise.all([
-        fetch("/policy/state"),
-        fetch("/approvals?status=pending"),
-        fetch("/capabilities?active_only=false"),
-        fetch("/services"),
-        fetch("/policy/devices")
+      if (refreshing) {
+        return;
+      }
+      refreshing = true;
+      try {
+        await refreshOnce();
+      } catch (_err) {
+        if (controlsLoaded) {
+          bar.reportUnreachable();
+        }
+        setFreshness(false);
+      } finally {
+        refreshing = false;
+      }
+    }
+
+    async function refreshOnce() {
+      const [policy, approvalsData, capsData, servicesData, devicesData] = await Promise.all([
+        fetchJsonOrNull("/policy/state"),
+        fetchJsonOrNull("/approvals?status=pending"),
+        fetchJsonOrNull("/capabilities?active_only=false"),
+        fetchJsonOrNull("/services"),
+        fetchJsonOrNull("/policy/devices")
       ]);
       const isModalOpen = () => modal.hasAttribute("open") && modal.getAttribute("open") !== "false";
-      if (pRes.ok) {
-        bar.policyState = await pRes.json();
+
+      // The policy bar must never keep showing last-good state while blind.
+      const hubOk = Boolean(policy) && typeof policy === "object";
+      if (hubOk) {
+        lastHubOkAt = Date.now();
+        if (controlsLoaded) {
+          bar.reportUpdate(policy);
+        }
+      } else if (controlsLoaded) {
+        bar.reportUnreachable();
       }
-      if (aRes.ok) {
-        const { approvals = [] } = await aRes.json();
+      setFreshness(hubOk);
+
+      if (approvalsData) {
+        const approvals = approvalsData.approvals || [];
         const box = document.getElementById("approvalsList");
+        markCardOk("approvalsList");
         box.innerHTML = approvals.length === 0
-          ? '<span class="item-meta">No pending approvals. Blue-team policy active.</span>'
+          ? '<span class="item-meta">No pending approvals.</span>'
           : "";
         for (const ap of approvals) {
           const row = document.createElement("div");
           row.className = "item";
+          row.dataset.approvalId = String(ap.approval_id);
           const info = document.createElement("div");
           const title = document.createElement("strong");
           title.textContent = `${ap.action} (${ap.action_class})`;
@@ -1143,23 +1389,36 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           actions.style.gap = "8px";
           const apLabel = `${ap.action} from ${ap.actor}`;
           const btnApprove = document.createElement("button");
+          btnApprove.type = "button";
           btnApprove.className = "btn primary";
           btnApprove.textContent = "Approve";
           btnApprove.setAttribute("aria-label", `Approve ${apLabel}`);
           btnApprove.onclick = () => confirmApproval(ap, "approve");
           const btnDeny = document.createElement("button");
+          btnDeny.type = "button";
           btnDeny.className = "btn danger";
           btnDeny.textContent = "Deny";
           btnDeny.setAttribute("aria-label", `Deny ${apLabel}`);
           btnDeny.onclick = () => confirmApproval(ap, "deny");
+          // Keep the per-approval in-flight guard: if a decision is already
+          // running (the dialog's onConfirm holds the approval id), the rebuilt
+          // row must render its buttons disabled.
+          const approvalId = String(ap.approval_id);
+          if (resolvingApprovals.has(approvalId)) {
+            btnApprove.disabled = true;
+            btnDeny.disabled = true;
+          }
           actions.append(btnApprove, btnDeny);
           row.append(info, actions);
           box.appendChild(row);
         }
+      } else {
+        showCardError("approvalsList", "pending approvals");
       }
-      if (cRes.ok) {
-        const { capabilities = [] } = await cRes.json();
+      if (capsData) {
+        const capabilities = capsData.capabilities || [];
         const box = document.getElementById("capsList");
+        markCardOk("capsList");
         box.innerHTML = capabilities.length === 0
           ? '<span class="item-meta">No capabilities registered yet.</span>'
           : "";
@@ -1176,13 +1435,16 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           row.appendChild(left);
           box.appendChild(row);
         }
+      } else {
+        showCardError("capsList", "capabilities");
       }
-      if (sRes.ok) {
-        const services = await sRes.json();
+      if (servicesData) {
+        const services = Array.isArray(servicesData) ? servicesData : [];
         if (!isModalOpen()) {
           modal.availableApps = services.map((s) => s.name);
         }
         const box = document.getElementById("servicesList");
+        markCardOk("servicesList");
         box.innerHTML = services.length === 0
           ? '<span class="item-meta">No services registered.</span>'
           : "";
@@ -1199,9 +1461,11 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           row.appendChild(left);
           box.appendChild(row);
         }
+      } else {
+        showCardError("servicesList", "registered services");
       }
-      if (dRes && dRes.ok) {
-        const { devices = [] } = await dRes.json();
+      if (devicesData) {
+        const devices = devicesData.devices || [];
         const ids = ["local-device"];
         for (const dev of devices) {
           if (dev && !dev.revoked && dev.device_id && !ids.includes(dev.device_id)) {
@@ -1217,9 +1481,12 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     // Approvals run a policy-gated action; a one-click Approve/Deny on a list
     // that rebuilds every 5 s risked confirming the wrong row. Each decision now
     // goes through the shared confirm dialog, which names the action and actor
-    // and disables itself while the POST is in flight.
+    // and disables itself while the POST is in flight; the POST runs under the
+    // per-approval in-flight guard so the row's buttons stay disabled even as
+    // the list rebuilds behind the dialog, and failures surface per approval.
     function confirmApproval(ap, verb) {
       const isApprove = verb === "approve";
+      const approvalId = String(ap.approval_id);
       return confirmAction({
         title: isApprove ? "Approve this action?" : "Deny this action?",
         body: `${isApprove ? "Approve and run" : "Deny"} ${ap.action} (${ap.action_class}) `
@@ -1228,32 +1495,44 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         busyLabel: isApprove ? "Approving…" : "Denying…",
         danger: true,
         tone: isApprove ? "primary" : "danger",
-        onConfirm: () => resolveApproval(ap.approval_id, verb),
+        onConfirm: async () => {
+          if (resolvingApprovals.has(approvalId)) return;
+          resolvingApprovals.add(approvalId);
+          syncApprovalButtons(approvalId);
+          try {
+            await resolveApproval(ap, verb);
+          } finally {
+            resolvingApprovals.delete(approvalId);
+            syncApprovalButtons(approvalId);
+          }
+        },
       });
     }
 
-    async function resolveApproval(id, verb) {
-      const r = await fetch(`/approvals/${encodeURIComponent(id)}/${verb}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(activeStepUpPayload())
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        // Throw so the confirm dialog shows the reason inline and stays open for
-        // retry. A 401 (missing/stale step-up) can't be fixed inside the modal —
-        // the TOTP field is inert while it's open — so close and refocus it.
-        const err = new Error(data.detail || "Step-up TOTP or Passkey verification required");
-        if (r.status === 401) {
-          err.dismiss = true;
-          err.afterDismiss = () => {
-            totpInput.focus();
-            showToast("Enter a fresh 6-digit TOTP code above, then run the action again.");
-          };
+    function syncApprovalButtons(approvalId) {
+      const busy = resolvingApprovals.has(approvalId);
+      for (const row of document.querySelectorAll("#approvalsList .item")) {
+        if (row.dataset.approvalId === approvalId) {
+          for (const b of row.querySelectorAll("button")) {
+            b.disabled = busy;
+          }
         }
-        throw err;
       }
-      showToast(`Approval ${id} marked ${data.status}`);
+    }
+
+    async function resolveApproval(ap, verb) {
+      const label = (verb === "approve" ? "Approval of " : "Denial of ") + ap.action;
+      const res = await postAction(
+        label,
+        `/approvals/${encodeURIComponent(ap.approval_id)}/${verb}`,
+        activeStepUpPayload(),
+        // One key per approval: approving B must not clear A's failure.
+        { action: "approval:" + ap.approval_id, hint: "Step-up TOTP or Passkey verification required" }
+      );
+      if (!res.ok) {
+        return;
+      }
+      notify(`Approval ${ap.approval_id} marked ${res.data.status}`);
       totpInput.value = "";
       refreshAll();
     }
@@ -1270,52 +1549,44 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         modal.setPasskeyAssertion(token);
       }
     });
-    // Report success only once the hub has accepted the request: a refused
-    // Freeze or Restore must never read as done.
-    async function failureDetail(r, fallback) {
-      try {
-        const data = await r.json();
-        return data.detail || fallback;
-      } catch (_err) {
-        return fallback;
-      }
-    }
-
+    // Report success only once the hub has accepted the request: a refused,
+    // unreachable or crashed Freeze must never read as done, and its failure
+    // stays on screen (inside the policy bar, which keeps Freeze as "Retry").
     bar.addEventListener("ecosystem-restore-restrictions", async () => {
-      const r = await fetch("/policy/restrictions/on", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      if (!r.ok) {
-        showToast(await failureDetail(r, "Restrictions were NOT restored (HTTP " + r.status + ")"));
+      const res = await postAction("Restoring restrictions", "/policy/restrictions/on", {}, { action: "restore" });
+      if (!res.ok) {
         return;
       }
-      showToast("Conservative Restrictions: On restored");
+      notify("Conservative Restrictions: On restored");
       refreshAll();
     });
     bar.addEventListener("ecosystem-freeze-request", async () => {
-      const r = await fetch("/policy/freeze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ initiated_by: "hub-ui", channel: "hub_ui", reason: "Emergency Freeze triggered from Hub UI" })
-      });
-      if (!r.ok) {
-        showToast(await failureDetail(r, "Freeze was NOT engaged (HTTP " + r.status + ")"));
+      const res = await postAction(
+        "Freeze",
+        "/policy/freeze",
+        { initiated_by: "hub-ui", channel: "hub_ui", reason: "Emergency Freeze triggered from Hub UI" },
+        { action: "freeze", onFailure: (msg) => bar.reportFailure(msg, { action: "freeze" }) }
+      );
+      if (!res.ok) {
         return;
       }
-      showToast("Ecosystem Freeze engaged");
+      bar.clearFailure();
+      notify("Ecosystem Freeze engaged");
       refreshAll();
     });
     bar.addEventListener("ecosystem-resume-request", async () => {
-      const r = await fetch("/policy/resume", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(activeStepUpPayload({ reason: "Operator resumed from Hub UI" }))
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        showToast(data.detail || "Verify with Passkey or enter 6-digit TOTP code to Resume");
+      const res = await postAction(
+        "Resume",
+        "/policy/resume",
+        activeStepUpPayload({ reason: "Operator resumed from Hub UI" }),
+        { action: "resume", hint: "Verify with Passkey or enter 6-digit TOTP code to Resume" }
+      );
+      if (!res.ok) {
         return;
       }
       totpInput.value = "";
-      showToast("Normal policy operation resumed");
+      bar.clearFailure();
+      notify("Normal policy operation resumed");
       refreshAll();
     });
     modal.addEventListener("ecosystem-override-submit", async (ev) => {
@@ -1334,37 +1605,62 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       } else if (stepUp.credential) {
         body.step_up_token = stepUp.credential;
       }
-      const r = await fetch("/policy/restrictions/off", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        showToast(data.detail || "Failed to activate scoped override");
+      const res = await postAction("Scoped override", "/policy/restrictions/off", body, { action: "override" });
+      if (!res.ok) {
         return;
       }
-      showToast("Signed scoped Restrictions: Off grant active");
+      notify("Signed scoped Restrictions: Off grant active");
       refreshAll();
     });
 
+    // The 2FA secret goes in a dialog the operator can copy from, never in the
+    // notice channel (status/alert regions are announced and auto-visible).
+    const enrollDialog = document.getElementById("enrollDialog");
+    function closeEnrollDialog() {
+      document.getElementById("enrollSecret").textContent = "";
+      document.getElementById("enrollUri").textContent = "";
+      if (enrollDialog.open) {
+        enrollDialog.close();
+      }
+    }
+    document.getElementById("enrollDone").addEventListener("click", closeEnrollDialog);
+    enrollDialog.addEventListener("cancel", () => {
+      document.getElementById("enrollSecret").textContent = "";
+      document.getElementById("enrollUri").textContent = "";
+    });
+    document.getElementById("enrollCopy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById("enrollSecret").textContent);
+        notify("Secret copied to clipboard");
+      } catch (_err) {
+        reportFailure("Could not copy automatically. Select the secret and copy it manually.");
+      }
+    });
+
     document.getElementById("btnEnrollTotp").addEventListener("click", async () => {
-      const r = await fetch("/auth/step-up/totp/enroll", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(activeStepUpPayload({ operator_id: "admin" }))
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        showToast(data.detail || "2FA already enrolled (enter current TOTP code to rotate)");
+      const res = await postAction(
+        "2FA enrolment",
+        "/auth/step-up/totp/enroll",
+        activeStepUpPayload({ operator_id: "admin" }),
+        { action: "enroll", hint: "2FA already enrolled (enter current TOTP code to rotate)" }
+      );
+      if (!res.ok) {
         return;
       }
-      showToast(`TOTP Secret enrolled: ${data.secret} (${data.otpauth_uri})`);
+      document.getElementById("enrollSecret").textContent = res.data.secret || "";
+      document.getElementById("enrollUri").textContent = res.data.otpauth_uri || "";
+      if (typeof enrollDialog.showModal === "function") {
+        enrollDialog.showModal();
+        document.getElementById("enrollDone").focus();
+      } else {
+        enrollDialog.setAttribute("open", "");
+      }
+      notify("2FA enrolled. Save the secret shown in the dialog.");
     });
 
     document.getElementById("btnEnrollPasskey").addEventListener("click", async () => {
       if (!window.PublicKeyCredential || !navigator.credentials) {
-        showToast("WebAuthn Passkeys require a supported browser on localhost or HTTPS");
+        reportFailure("WebAuthn Passkeys require a supported browser on localhost or HTTPS");
         return;
       }
       try {
@@ -1375,7 +1671,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         });
         const opts = await optRes.json();
         if (!optRes.ok) {
-          showToast(opts.detail || "Step-up verification required to enroll an additional passkey");
+          reportFailure(opts.detail || "Step-up verification required to enroll an additional passkey");
           return;
         }
         const cred = await navigator.credentials.create({
@@ -1391,7 +1687,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           }
         });
         if (!cred || !cred.response || typeof cred.response.getPublicKey !== "function") {
-          showToast("Browser did not expose SPKI public key; try Safari 15+, Chrome 105+, or Firefox 119+");
+          reportFailure("Browser did not expose SPKI public key; try Safari 15+, Chrome 105+, or Firefox 119+");
           return;
         }
         const spkiBuf = cred.response.getPublicKey();
@@ -1408,18 +1704,18 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         });
         const regData = await regRes.json();
         if (!regRes.ok) {
-          showToast(regData.detail || "Passkey registration failed");
+          reportFailure(regData.detail || "Passkey registration failed");
           return;
         }
-        showToast("Hardware Passkey enrolled successfully");
+        notify("Hardware Passkey enrolled successfully");
       } catch (err) {
-        showToast("Passkey enrollment cancelled or failed: " + (err && err.message ? err.message : String(err)));
+        reportFailure("Passkey enrollment cancelled or failed: " + (err && err.message ? err.message : String(err)));
       }
     });
 
     async function verifyWithPasskey() {
       if (!window.PublicKeyCredential || !navigator.credentials) {
-        showToast("WebAuthn Passkeys require a supported browser on localhost or HTTPS");
+        reportFailure("WebAuthn Passkeys require a supported browser on localhost or HTTPS");
         return null;
       }
       try {
@@ -1430,7 +1726,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         });
         const opts = await optRes.json();
         if (!optRes.ok || !(opts.allowCredentials || []).length) {
-          showToast("No Passkey enrolled yet — click Setup Passkey first");
+          reportFailure("No Passkey enrolled yet — click Setup Passkey first");
           return null;
         }
         const assertion = await navigator.credentials.get({
@@ -1457,15 +1753,15 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         });
         const verData = await verRes.json();
         if (!verRes.ok) {
-          showToast(verData.detail || "Passkey verification failed");
+          reportFailure(verData.detail || "Passkey verification failed");
           return null;
         }
         cachedStepUpToken = verData.step_up_token;
         cachedStepUpExpiresAt = verData.expires_at;
-        showToast("Passkey verified — 5-minute step-up session active");
+        notify("Passkey verified — 5-minute step-up session active");
         return cachedStepUpToken;
       } catch (err) {
-        showToast("Passkey verification cancelled or failed: " + (err && err.message ? err.message : String(err)));
+        reportFailure("Passkey verification cancelled or failed: " + (err && err.message ? err.message : String(err)));
         return null;
       }
     }

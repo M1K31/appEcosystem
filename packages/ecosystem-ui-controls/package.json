@@ -24,7 +24,7 @@
   ],
   "scripts": {
     "build": "node scripts/build-browser.js",
-    "test": "node --test"
+    "test": "node scripts/require-node-20-for-tests.js && node --test"
   },
   "engines": {
     "node": ">=18"
