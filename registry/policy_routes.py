@@ -1018,9 +1018,22 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     function failureText(msg) {
       return typeof msg === "string" && msg ? msg : "The hub rejected the request.";
     }
-    function fallbackAlert(msg) {
+    function clearFallbackFailures(action) {
+      if (!action) return;
+      for (const el of document.querySelectorAll(
+        `#fallbackAlerts [data-failure-action="${CSS.escape(action)}"]`
+      )) {
+        el.remove();
+      }
+    }
+    function fallbackAlert(msg, opts) {
+      const action = opts && opts.action;
+      // One alert per action key: a repeat replaces the prior one, and a later
+      // success (clearFallbackFailures) can remove it, mirroring the notice region.
+      clearFallbackFailures(action);
       const row = document.createElement("div");
       row.className = "fallback-alert";
+      if (action) row.dataset.failureAction = action;
       const text = document.createElement("span");
       text.textContent = "Error: " + msg;
       const dismiss = document.createElement("button");
@@ -1043,7 +1056,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       if (noticesLoaded) {
         notices.reportFailure(text, opts || {});
       } else {
-        fallbackAlert(text);
+        fallbackAlert(text, opts || {});
       }
     }
     function describeFailure(label, details) {
@@ -1112,9 +1125,11 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         fail(label + " was NOT confirmed: the hub sent a reply that could not be read.");
         return { ok: false, data: {}, status: r.status };
       }
-      // Confirmed: an earlier failure of this same action no longer applies.
-      if (noticesLoaded && o.action) {
-        notices.clearFailures(o.action);
+      // Confirmed: an earlier failure of this same action no longer applies —
+      // clear it from the notice region and the no-bundle fallback alike.
+      if (o.action) {
+        if (noticesLoaded) notices.clearFailures(o.action);
+        clearFallbackFailures(o.action);
       }
       return { ok: true, data: res.data };
     }
@@ -1186,6 +1201,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     let confirmInitiatedCloses = 0;
     let confirmDismissedWhileBusy = false;
     let confirmRestoreFocus = null;
+    let confirmOpener = null;
 
     function confirmSetBusy(on) {
       confirmBusy = on;
@@ -1205,12 +1221,19 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     // connected, native restoration already handled it and this is a no-op.
     function confirmMaybeRestoreFocus() {
       const restore = confirmRestoreFocus;
+      const opener = confirmOpener;
       confirmRestoreFocus = null;
+      confirmOpener = null;
       if (!restore) return;
-      const active = document.activeElement;
-      if (!active || active === document.body) {
+      // Native <dialog> restoration targets the element that opened the dialog.
+      // If it is still connected, let native restoration focus it. If a list
+      // refresh detached it, native restoration lands on <body>, so restore the
+      // current control ourselves — on a later frame, after native restoration
+      // has run, so ours is the focus that sticks.
+      if (opener && opener.isConnected) return;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
         try { restore(); } catch (_e) {}
-      }
+      }));
     }
 
     function confirmFinish(value) {
@@ -1253,6 +1276,9 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         if (myId !== confirmActiveId || !confirmBusy) return;
         if (confirmDismissedWhileBusy) { confirmFinish(false); return; }
         if (err && err.dismiss) {
+          // afterDismiss owns focus (e.g. moves it to the TOTP field), so the
+          // generic opener-restore must not run and steal it back.
+          confirmRestoreFocus = null;
           const after = (typeof err.afterDismiss === "function") ? err.afterDismiss : null;
           confirmFinish(false);
           if (after) { try { after(); } catch (_e) {} }
@@ -1298,6 +1324,9 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       confirmCancelBtn.disabled = false;
       return new Promise((resolve) => {
         confirmResolver = resolve;
+        // The control that opened the dialog, so focus can return to it (or its
+        // current replacement) on close.
+        confirmOpener = (document.activeElement instanceof HTMLElement) ? document.activeElement : null;
         confirmDialog.showModal();
         (danger ? confirmCancelBtn : confirmOkBtn).focus();
       });
@@ -1412,12 +1441,14 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           btnApprove.type = "button";
           btnApprove.className = "btn primary";
           btnApprove.textContent = "Approve";
+          btnApprove.dataset.verb = "approve";
           btnApprove.setAttribute("aria-label", `Approve ${apLabel}`);
           btnApprove.onclick = () => confirmApproval(ap, "approve");
           const btnDeny = document.createElement("button");
           btnDeny.type = "button";
           btnDeny.className = "btn danger";
           btnDeny.textContent = "Deny";
+          btnDeny.dataset.verb = "deny";
           btnDeny.setAttribute("aria-label", `Deny ${apLabel}`);
           btnDeny.onclick = () => confirmApproval(ap, "deny");
           // Keep the per-approval in-flight guard: if a decision is already
@@ -1521,7 +1552,9 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           const row = document.querySelector(
             `#approvalsList .item[data-approval-id="${CSS.escape(approvalId)}"]`
           );
-          const btn = row && row.querySelector("button:not([disabled])");
+          // Restore focus to the control for THIS verb (Deny → Deny), not the
+          // first button, which would move a Deny opener onto Approve.
+          const btn = row && row.querySelector(`button[data-verb="${verb}"]:not([disabled])`);
           (btn || totpInput).focus();
         },
         onConfirm: async () => {

@@ -157,11 +157,31 @@ def test_confirm_dialog_restores_focus_when_the_opener_is_detached(ui_script):
     # the detached opener, dropping focus to <body>; the page must then focus the
     # current control for that approval (or a fallback) instead of losing place.
     assert "function confirmMaybeRestoreFocus" in ui_script
-    assert "active === document.body" in ui_script
+    # Decided by whether the opener is still connected (reliable), not by a
+    # race against native restoration's timing; restored on a later frame.
+    assert "opener.isConnected" in ui_script
+    assert "requestAnimationFrame" in ui_script
+    assert "confirmOpener = (document.activeElement" in ui_script
     assert "restoreFocus:" in ui_script
-    # The restore target is the current row's enabled control for this approval.
+    # The restore target is the current row's control FOR THIS VERB (a Deny opener
+    # must not land on Approve), or the TOTP field as a fallback.
     assert '#approvalsList .item[data-approval-id="${CSS.escape(approvalId)}"]' in ui_script
+    assert 'button[data-verb="${verb}"]:not([disabled])' in ui_script
+    assert 'btnApprove.dataset.verb = "approve"' in ui_script
+    assert 'btnDeny.dataset.verb = "deny"' in ui_script
     assert '(btn || totpInput).focus()' in ui_script
+
+
+def test_no_bundle_fallback_alert_clears_on_a_successful_retry(ui_script):
+    script = _inline_script(ui_script)
+    # In the no-bundle fallback, alerts are keyed by action so a later success
+    # clears them, mirroring the notice region (not left stuck until dismissed).
+    assert "function clearFallbackFailures" in script
+    assert "row.dataset.failureAction = action" in script
+    assert 'data-failure-action="${CSS.escape(action)}"' in script
+    # postAction clears the fallback alert for the action on success.
+    post = script[script.index("async function postAction"): script.index("function activeStepUpPayload")]
+    assert "clearFallbackFailures(o.action)" in post
 
 
 def test_confirm_dialog_disables_itself_while_in_flight(ui_script):
