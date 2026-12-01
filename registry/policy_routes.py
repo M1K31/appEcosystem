@@ -906,6 +906,19 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       background: var(--cp-bg); border: 1px solid var(--cp-border);
       font-size: 14px; overflow-wrap: anywhere; user-select: all;
     }
+    .confirm-dialog {
+      border: none; border-radius: 16px; padding: 0;
+      width: calc(100% - 32px); max-width: 440px;
+      background: var(--cp-card); color: var(--cp-text);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+    }
+    .confirm-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+    .confirm-card { padding: 20px 22px; display: flex; flex-direction: column; gap: 12px; }
+    .confirm-title { font-size: 17px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+    .confirm-body { font-size: 14px; margin: 0; line-height: 1.5; color: var(--cp-text); }
+    .confirm-error { font-size: 13px; font-weight: 600; margin: 0; color: #d70015; }
+    @media (prefers-color-scheme: dark) { .confirm-error { color: #ff6961; } }
+    .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -952,6 +965,18 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       </div>
     </dialog>
 
+    <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
+      <div class="confirm-card">
+        <h2 id="confirmTitle" class="confirm-title"></h2>
+        <p id="confirmBody" class="confirm-body"></p>
+        <p id="confirmError" class="confirm-error" role="alert" hidden></p>
+        <div class="confirm-actions">
+          <button type="button" id="confirmCancel" class="btn">Cancel</button>
+          <button type="button" id="confirmOk" class="btn danger">Confirm</button>
+        </div>
+      </div>
+    </dialog>
+
     <div class="grid">
       <section class="card" aria-labelledby="approvalsHeading">
         <h2 id="approvalsHeading">Pending Operator Approvals</h2>
@@ -993,9 +1018,22 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     function failureText(msg) {
       return typeof msg === "string" && msg ? msg : "The hub rejected the request.";
     }
-    function fallbackAlert(msg) {
+    function clearFallbackFailures(action) {
+      if (!action) return;
+      for (const el of document.querySelectorAll(
+        `#fallbackAlerts [data-failure-action="${CSS.escape(action)}"]`
+      )) {
+        el.remove();
+      }
+    }
+    function fallbackAlert(msg, opts) {
+      const action = opts && opts.action;
+      // One alert per action key: a repeat replaces the prior one, and a later
+      // success (clearFallbackFailures) can remove it, mirroring the notice region.
+      clearFallbackFailures(action);
       const row = document.createElement("div");
       row.className = "fallback-alert";
+      if (action) row.dataset.failureAction = action;
       const text = document.createElement("span");
       text.textContent = "Error: " + msg;
       const dismiss = document.createElement("button");
@@ -1018,7 +1056,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       if (noticesLoaded) {
         notices.reportFailure(text, opts || {});
       } else {
-        fallbackAlert(text);
+        fallbackAlert(text, opts || {});
       }
     }
     function describeFailure(label, details) {
@@ -1074,22 +1112,24 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         });
       } catch (_err) {
         fail(describeFailure(label, {}));
-        return { ok: false, data: {} };
+        return { ok: false, data: {}, status: 0 };
       }
       const r = res.r;
       if (!r.ok) {
         const data = res.data && typeof res.data === "object" ? res.data : {};
         const detail = typeof data.detail === "string" && data.detail ? data.detail : (o.hint || "");
         fail(describeFailure(label, { status: r.status, detail }));
-        return { ok: false, data };
+        return { ok: false, data, status: r.status };
       }
       if (!res.data || typeof res.data !== "object") {
         fail(label + " was NOT confirmed: the hub sent a reply that could not be read.");
-        return { ok: false, data: {} };
+        return { ok: false, data: {}, status: r.status };
       }
-      // Confirmed: an earlier failure of this same action no longer applies.
-      if (noticesLoaded && o.action) {
-        notices.clearFailures(o.action);
+      // Confirmed: an earlier failure of this same action no longer applies —
+      // clear it from the notice region and the no-bundle fallback alike.
+      if (o.action) {
+        if (noticesLoaded) notices.clearFailures(o.action);
+        clearFallbackFailures(o.action);
       }
       return { ok: true, data: res.data };
     }
@@ -1137,6 +1177,159 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           ? "Hub unreachable · last update " + clock(lastHubOkAt)
           : "Hub unreachable · no update received yet";
       }
+    }
+
+    // One shared, accessible confirmation dialog for consequential hub actions.
+    // The native <dialog> provides modality, a focus trap, Escape and a backdrop;
+    // an async onConfirm runs with both buttons disabled so an action can't be
+    // double-submitted or mis-clicked while the approvals list rebuilds under the
+    // pointer. A thrown message surfaces in a role="alert" region for retry; an
+    // error marked `dismiss` closes the dialog and runs `afterDismiss` instead
+    // (e.g. to refocus the page's TOTP field, which is inert while the dialog is
+    // open). Body text is set via textContent, so interpolated values can't
+    // inject markup.
+    const confirmDialog = document.getElementById("confirmDialog");
+    const confirmTitleEl = document.getElementById("confirmTitle");
+    const confirmBodyEl = document.getElementById("confirmBody");
+    const confirmErrorEl = document.getElementById("confirmError");
+    const confirmOkBtn = document.getElementById("confirmOk");
+    const confirmCancelBtn = document.getElementById("confirmCancel");
+    let confirmResolver = null;
+    let confirmBusy = false;
+    let confirmOnConfirm = null;
+    let confirmActiveId = 0;
+    let confirmInitiatedCloses = 0;
+    let confirmDismissedWhileBusy = false;
+    let confirmRestoreFocus = null;
+    let confirmOpener = null;
+
+    function confirmSetBusy(on) {
+      confirmBusy = on;
+      confirmOkBtn.disabled = on;
+      confirmCancelBtn.disabled = on;
+      confirmOkBtn.setAttribute("aria-busy", on ? "true" : "false");
+      confirmOkBtn.textContent = on ? confirmOkBtn.dataset.busyLabel : confirmOkBtn.dataset.idleLabel;
+      if (on) confirmDialog.setAttribute("closedby", "none");
+      else confirmDialog.removeAttribute("closedby");
+    }
+
+    // Native <dialog> restores focus to the element that opened it. The
+    // approvals list rebuilds every 5 s, so that opener can be detached by the
+    // time the dialog closes, dropping focus to <body>. When that happens, put
+    // focus back on the current control for this request (or a stable fallback)
+    // rather than losing the keyboard user's place; when the opener is still
+    // connected, native restoration already handled it and this is a no-op.
+    function confirmMaybeRestoreFocus() {
+      const restore = confirmRestoreFocus;
+      const opener = confirmOpener;
+      confirmRestoreFocus = null;
+      confirmOpener = null;
+      if (!restore) return;
+      // Native <dialog> restoration targets the element that opened the dialog.
+      // If it is still connected, let native restoration focus it. If a list
+      // refresh detached it, native restoration lands on <body>, so restore the
+      // current control ourselves — on a later frame, after native restoration
+      // has run, so ours is the focus that sticks.
+      if (opener && opener.isConnected) return;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        try { restore(); } catch (_e) {}
+      }));
+    }
+
+    function confirmFinish(value) {
+      if (!confirmResolver) return;
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      confirmOnConfirm = null;
+      confirmBusy = false;
+      if (confirmDialog.open) { confirmInitiatedCloses += 1; confirmDialog.close(); }
+      resolve(value);
+      confirmMaybeRestoreFocus();
+    }
+
+    confirmCancelBtn.addEventListener("click", () => { if (!confirmBusy) confirmFinish(false); });
+    confirmDialog.addEventListener("cancel", (e) => { e.preventDefault(); if (!confirmBusy) confirmFinish(false); });
+    confirmDialog.addEventListener("click", (e) => { if (!confirmBusy && e.target === confirmDialog) confirmFinish(false); });
+    confirmDialog.addEventListener("close", () => {
+      if (confirmInitiatedCloses > 0) { confirmInitiatedCloses -= 1; return; }
+      if (!confirmResolver) return;
+      if (confirmBusy) { confirmDismissedWhileBusy = true; return; }
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      confirmOnConfirm = null;
+      resolve(false);
+      confirmMaybeRestoreFocus();
+    });
+    confirmOkBtn.addEventListener("click", () => {
+      if (confirmBusy) return;
+      if (typeof confirmOnConfirm !== "function") { confirmFinish(true); return; }
+      const myId = confirmActiveId;
+      const fn = confirmOnConfirm;
+      confirmErrorEl.hidden = true;
+      confirmErrorEl.textContent = "";
+      confirmDismissedWhileBusy = false;
+      confirmSetBusy(true);
+      Promise.resolve().then(fn).then(() => {
+        if (myId !== confirmActiveId || !confirmBusy) return;
+        confirmFinish(true);
+      }).catch((err) => {
+        if (myId !== confirmActiveId || !confirmBusy) return;
+        if (confirmDismissedWhileBusy) { confirmFinish(false); return; }
+        if (err && err.dismiss) {
+          // afterDismiss owns focus (e.g. moves it to the TOTP field), so the
+          // generic opener-restore must not run and steal it back.
+          confirmRestoreFocus = null;
+          const after = (typeof err.afterDismiss === "function") ? err.afterDismiss : null;
+          confirmFinish(false);
+          if (after) { try { after(); } catch (_e) {} }
+          return;
+        }
+        confirmSetBusy(false);
+        confirmErrorEl.textContent = (err && err.message) || "Something went wrong. Please try again.";
+        confirmErrorEl.hidden = false;
+        confirmOkBtn.focus();
+      });
+    });
+
+    function confirmAction(opts) {
+      opts = opts || {};
+      if (confirmBusy) return Promise.resolve(false);
+      if (confirmResolver) {
+        const stale = confirmResolver;
+        confirmResolver = null;
+        if (confirmDialog.open) { confirmInitiatedCloses += 1; confirmDialog.close(); }
+        stale(false);
+      }
+      confirmBusy = false;
+      confirmDismissedWhileBusy = false;
+      confirmRestoreFocus = typeof opts.restoreFocus === "function" ? opts.restoreFocus : null;
+      confirmActiveId += 1;
+      confirmOnConfirm = typeof opts.onConfirm === "function" ? opts.onConfirm : null;
+      confirmTitleEl.textContent = opts.title || "Confirm action";
+      confirmBodyEl.textContent = opts.body || "";
+      confirmBodyEl.hidden = !opts.body;
+      confirmErrorEl.hidden = true;
+      confirmErrorEl.textContent = "";
+      confirmDialog.removeAttribute("closedby");
+      const danger = opts.danger !== false;
+      confirmDialog.setAttribute("role", danger ? "alertdialog" : "dialog");
+      confirmOkBtn.className = "btn " + (opts.tone === "primary" ? "primary" : "danger");
+      const idleLabel = opts.confirmLabel || "Confirm";
+      confirmOkBtn.dataset.idleLabel = idleLabel;
+      confirmOkBtn.dataset.busyLabel = opts.busyLabel || "Working…";
+      confirmOkBtn.textContent = idleLabel;
+      confirmOkBtn.disabled = false;
+      confirmOkBtn.setAttribute("aria-busy", "false");
+      confirmCancelBtn.textContent = opts.cancelLabel || "Cancel";
+      confirmCancelBtn.disabled = false;
+      return new Promise((resolve) => {
+        confirmResolver = resolve;
+        // The control that opened the dialog, so focus can return to it (or its
+        // current replacement) on close.
+        confirmOpener = (document.activeElement instanceof HTMLElement) ? document.activeElement : null;
+        confirmDialog.showModal();
+        (danger ? confirmCancelBtn : confirmOkBtn).focus();
+      });
     }
 
     // A card whose data could not be loaded says so (with the time it last
@@ -1243,36 +1436,29 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           const actions = document.createElement("div");
           actions.style.display = "flex";
           actions.style.gap = "8px";
+          const apLabel = `${ap.action} from ${ap.actor}`;
           const btnApprove = document.createElement("button");
           btnApprove.type = "button";
           btnApprove.className = "btn primary";
           btnApprove.textContent = "Approve";
-          btnApprove.setAttribute("aria-label", `Approve ${ap.action} from ${ap.actor}`);
+          btnApprove.dataset.verb = "approve";
+          btnApprove.setAttribute("aria-label", `Approve ${apLabel}`);
+          btnApprove.onclick = () => confirmApproval(ap, "approve");
           const btnDeny = document.createElement("button");
           btnDeny.type = "button";
           btnDeny.className = "btn danger";
           btnDeny.textContent = "Deny";
-          btnDeny.setAttribute("aria-label", `Deny ${ap.action} from ${ap.actor}`);
+          btnDeny.dataset.verb = "deny";
+          btnDeny.setAttribute("aria-label", `Deny ${apLabel}`);
+          btnDeny.onclick = () => confirmApproval(ap, "deny");
+          // Keep the per-approval in-flight guard: if a decision is already
+          // running (the dialog's onConfirm holds the approval id), the rebuilt
+          // row must render its buttons disabled.
           const approvalId = String(ap.approval_id);
-          const resolve = (verb) => async () => {
-            if (resolvingApprovals.has(approvalId)) {
-              return;
-            }
-            resolvingApprovals.add(approvalId);
-            syncApprovalButtons(approvalId);
-            try {
-              await resolveApproval(ap, verb);
-            } finally {
-              resolvingApprovals.delete(approvalId);
-              syncApprovalButtons(approvalId);
-            }
-          };
           if (resolvingApprovals.has(approvalId)) {
             btnApprove.disabled = true;
             btnDeny.disabled = true;
           }
-          btnApprove.onclick = resolve("approve");
-          btnDeny.onclick = resolve("deny");
           actions.append(btnApprove, btnDeny);
           row.append(info, actions);
           box.appendChild(row);
@@ -1343,6 +1529,48 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       }
     }
 
+    // Approvals run a policy-gated action; a one-click Approve/Deny on a list
+    // that rebuilds every 5 s risked confirming the wrong row. Each decision now
+    // goes through the shared confirm dialog, which names the action and actor
+    // and disables itself while the POST is in flight; the POST runs under the
+    // per-approval in-flight guard so the row's buttons stay disabled even as
+    // the list rebuilds behind the dialog, and failures surface per approval.
+    function confirmApproval(ap, verb) {
+      const isApprove = verb === "approve";
+      const approvalId = String(ap.approval_id);
+      return confirmAction({
+        title: isApprove ? "Approve this action?" : "Deny this action?",
+        body: `${isApprove ? "Approve and run" : "Deny"} ${ap.action} (${ap.action_class}) `
+          + `requested by ${ap.actor}${ap.summary ? ` — ${ap.summary}` : ""}.`,
+        confirmLabel: isApprove ? "Approve" : "Deny",
+        busyLabel: isApprove ? "Approving…" : "Denying…",
+        danger: true,
+        tone: isApprove ? "primary" : "danger",
+        restoreFocus: () => {
+          // The opening button may have been detached by a list refresh; put
+          // focus on the current control for this approval, or a stable fallback.
+          const row = document.querySelector(
+            `#approvalsList .item[data-approval-id="${CSS.escape(approvalId)}"]`
+          );
+          // Restore focus to the control for THIS verb (Deny → Deny), not the
+          // first button, which would move a Deny opener onto Approve.
+          const btn = row && row.querySelector(`button[data-verb="${verb}"]:not([disabled])`);
+          (btn || totpInput).focus();
+        },
+        onConfirm: async () => {
+          if (resolvingApprovals.has(approvalId)) return;
+          resolvingApprovals.add(approvalId);
+          syncApprovalButtons(approvalId);
+          try {
+            await resolveApproval(ap, verb);
+          } finally {
+            resolvingApprovals.delete(approvalId);
+            syncApprovalButtons(approvalId);
+          }
+        },
+      });
+    }
+
     function syncApprovalButtons(approvalId) {
       const busy = resolvingApprovals.has(approvalId);
       for (const row of document.querySelectorAll("#approvalsList .item")) {
@@ -1356,15 +1584,38 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
 
     async function resolveApproval(ap, verb) {
       const label = (verb === "approve" ? "Approval of " : "Denial of ") + ap.action;
+      let failureMessage = "";
       const res = await postAction(
         label,
         `/approvals/${encodeURIComponent(ap.approval_id)}/${verb}`,
         activeStepUpPayload(),
-        // One key per approval: approving B must not clear A's failure.
-        { action: "approval:" + ap.approval_id, hint: "Step-up TOTP or Passkey verification required" }
+        {
+          // One key per approval: approving B must not clear A's failure.
+          action: "approval:" + ap.approval_id,
+          hint: "Step-up TOTP or Passkey verification required",
+          // The confirm dialog shows the failure inline, so capture it here
+          // instead of raising a separate notice — each failure is reported once.
+          onFailure: (message) => { failureMessage = message; },
+        }
       );
       if (!res.ok) {
-        return;
+        // Throw so the confirm dialog shows the reason inline and stays open for
+        // retry (keeping the "unconfirmed" wording a network failure produced).
+        // A 401 (missing/stale step-up) can't be fixed inside the modal — the
+        // TOTP field is inert while it is open — so close the dialog and refocus it.
+        const err = new Error(failureMessage || "The hub did not accept the request. Please try again.");
+        if (res.status === 401) {
+          err.message = "Step-up required: enter a fresh TOTP or Passkey code above, then run the action again.";
+          err.dismiss = true;
+          err.afterDismiss = () => {
+            // The dialog closes, so the inline error is gone: surface the step-up
+            // instruction in the notice region under the same per-approval key
+            // postAction uses, so a successful retry clears it. Keep TOTP focus.
+            reportFailure(err.message, { action: "approval:" + ap.approval_id });
+            totpInput.focus();
+          };
+        }
+        throw err;
       }
       notify(`Approval ${ap.approval_id} marked ${res.data.status}`);
       totpInput.value = "";

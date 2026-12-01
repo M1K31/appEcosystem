@@ -90,6 +90,110 @@ def test_filled_buttons_meet_text_contrast(ui_script):
     assert re.search(r"\.btn\.danger\s*\{[^}]*background:\s*var\(--cp-fill-danger\)", ui_script)
 
 
+# --- Shared confirm dialog on hub approvals (UI audit A-I1, cross-app fix #5) ---
+
+
+def test_confirm_dialog_markup_is_present(ui_script):
+    # A single native <dialog> backs every confirmation, with a labelled title /
+    # body, a live-region error, and Cancel / Confirm controls.
+    assert 'id="confirmDialog"' in ui_script
+    assert 'aria-labelledby="confirmTitle"' in ui_script
+    assert 'aria-describedby="confirmBody"' in ui_script
+    assert 'id="confirmError"' in ui_script and 'role="alert"' in ui_script
+    assert 'id="confirmOk"' in ui_script and 'id="confirmCancel"' in ui_script
+
+
+def test_approvals_are_confirmed_before_they_resolve(ui_script):
+    # The Approve / Deny buttons must NOT call resolveApproval directly (a
+    # one-click decision on a list that rebuilds every 5 s). They go through the
+    # shared confirm dialog, which owns the resolve call via onConfirm.
+    assert "confirmApproval(ap, \"approve\")" in ui_script
+    assert "confirmApproval(ap, \"deny\")" in ui_script
+    assert ".onclick = () => resolveApproval(" not in ui_script
+    # The confirm dialog owns the resolve call via onConfirm (which runs it under
+    # the per-approval in-flight guard).
+    assert "await resolveApproval(ap, verb)" in ui_script
+    assert "confirmAction({" in ui_script
+
+
+def test_approval_buttons_name_their_target(ui_script):
+    # WCAG 2.5.3 Label in Name: the accessible name leads with the visible word
+    # and names the action + actor.
+    assert "`Approve ${apLabel}`" in ui_script
+    assert "`Deny ${apLabel}`" in ui_script
+    assert "const apLabel = `${ap.action} from ${ap.actor}`" in ui_script
+
+
+def test_approval_failure_shows_inline_and_401_refocuses_totp(ui_script):
+    fn = ui_script[ui_script.index("async function resolveApproval"):]
+    fn = fn[: fn.index('bar.addEventListener("ecosystem-manage-restrictions"')]
+    # Every failed response throws so the confirm dialog shows it inline and
+    # stays open for retry (not a silent close that looks like success).
+    assert "throw err" in fn
+    # Reported once: the notice is captured via onFailure, not raised separately.
+    assert "onFailure:" in fn
+    assert "failureMessage" in fn
+    # A 401 step-up closes the dialog (dismiss) and refocuses the TOTP field.
+    assert "res.status === 401" in fn
+    assert "err.dismiss = true" in fn
+    assert "totpInput.focus()" in fn
+    # Because the dialog closes, the step-up instruction is surfaced in the notice
+    # region under the same per-approval key postAction uses (so a retry clears it).
+    assert 'reportFailure(err.message, { action: "approval:" + ap.approval_id })' in fn
+    # Success is still only reported after the hub accepted the request.
+    assert fn.index("res.ok") < fn.index("marked")
+
+
+def test_postAction_failure_result_includes_the_http_status(ui_script):
+    post = ui_script[ui_script.index("async function postAction"): ui_script.index("function activeStepUpPayload")]
+    # The adapter needs the status to distinguish a 401 step-up from other failures.
+    assert "status: r.status" in post
+    assert "status: 0" in post  # network failure: no HTTP status
+
+
+def test_confirm_dialog_restores_focus_when_the_opener_is_detached(ui_script):
+    # The approvals list rebuilds every 5 s, so the button that opened the dialog
+    # can be detached by the time it closes. Native <dialog> restoration targets
+    # the detached opener, dropping focus to <body>; the page must then focus the
+    # current control for that approval (or a fallback) instead of losing place.
+    assert "function confirmMaybeRestoreFocus" in ui_script
+    # Decided by whether the opener is still connected (reliable), not by a
+    # race against native restoration's timing; restored on a later frame.
+    assert "opener.isConnected" in ui_script
+    assert "requestAnimationFrame" in ui_script
+    assert "confirmOpener = (document.activeElement" in ui_script
+    assert "restoreFocus:" in ui_script
+    # The restore target is the current row's control FOR THIS VERB (a Deny opener
+    # must not land on Approve), or the TOTP field as a fallback.
+    assert '#approvalsList .item[data-approval-id="${CSS.escape(approvalId)}"]' in ui_script
+    assert 'button[data-verb="${verb}"]:not([disabled])' in ui_script
+    assert 'btnApprove.dataset.verb = "approve"' in ui_script
+    assert 'btnDeny.dataset.verb = "deny"' in ui_script
+    assert '(btn || totpInput).focus()' in ui_script
+
+
+def test_no_bundle_fallback_alert_clears_on_a_successful_retry(ui_script):
+    script = _inline_script(ui_script)
+    # In the no-bundle fallback, alerts are keyed by action so a later success
+    # clears them, mirroring the notice region (not left stuck until dismissed).
+    assert "function clearFallbackFailures" in script
+    assert "row.dataset.failureAction = action" in script
+    assert 'data-failure-action="${CSS.escape(action)}"' in script
+    # postAction clears the fallback alert for the action on success.
+    post = script[script.index("async function postAction"): script.index("function activeStepUpPayload")]
+    assert "clearFallbackFailures(o.action)" in post
+
+
+def test_confirm_dialog_disables_itself_while_in_flight(ui_script):
+    handler = ui_script[ui_script.index("function confirmSetBusy"):]
+    handler = handler[: handler.index("function confirmFinish")]
+    # Both buttons disable and the confirm button shows a busy state while the
+    # action runs, so it can't be double-submitted.
+    assert "confirmOkBtn.disabled = on" in handler
+    assert "confirmCancelBtn.disabled = on" in handler
+    assert 'aria-busy' in handler
+
+
 # ---- failure visibility: unreachable hub and failed actions must be loud -----
 
 
@@ -242,5 +346,6 @@ def test_in_flight_approvals_stay_disabled_across_poll_rebuilds(ui_script):
     assert "resolvingApprovals.has(approvalId)" in rebuild
     assert "btnApprove.disabled = true" in rebuild
     assert "row.dataset.approvalId" in rebuild
-    # A second click while a request is pending is ignored.
-    assert "if (resolvingApprovals.has(approvalId)) {\n              return;" in rebuild
+    # A second click while a request is pending is ignored — the guard now lives
+    # in the dialog's onConfirm, which holds the approval id across list rebuilds.
+    assert "if (resolvingApprovals.has(approvalId)) return;" in script
