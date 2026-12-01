@@ -886,6 +886,19 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       margin-top: 12px; padding: 10px 14px; border-radius: 10px;
       font-size: 13px; background: rgba(0, 113, 227, 0.12); display: none;
     }
+    .confirm-dialog {
+      border: none; border-radius: 16px; padding: 0;
+      width: calc(100% - 32px); max-width: 440px;
+      background: var(--cp-card); color: var(--cp-text);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+    }
+    .confirm-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+    .confirm-card { padding: 20px 22px; display: flex; flex-direction: column; gap: 12px; }
+    .confirm-title { font-size: 17px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+    .confirm-body { font-size: 14px; margin: 0; line-height: 1.5; color: var(--cp-text); }
+    .confirm-error { font-size: 13px; font-weight: 600; margin: 0; color: #d70015; }
+    @media (prefers-color-scheme: dark) { .confirm-error { color: #ff6961; } }
+    .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -906,6 +919,18 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     <ecosystem-policy-bar id="policyBar" view-mode="admin"></ecosystem-policy-bar>
     <ecosystem-override-modal id="overrideModal"></ecosystem-override-modal>
     <div id="toast" class="status-toast" role="status" aria-live="polite"></div>
+
+    <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
+      <div class="confirm-card">
+        <h2 id="confirmTitle" class="confirm-title"></h2>
+        <p id="confirmBody" class="confirm-body"></p>
+        <p id="confirmError" class="confirm-error" role="alert" hidden></p>
+        <div class="confirm-actions">
+          <button type="button" id="confirmCancel" class="btn">Cancel</button>
+          <button type="button" id="confirmOk" class="btn danger">Confirm</button>
+        </div>
+      </div>
+    </dialog>
 
     <div class="grid">
       <section class="card" aria-labelledby="approvalsHeading">
@@ -965,6 +990,125 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       setTimeout(() => { toast.style.display = "none"; }, 6000);
     }
 
+    // One shared, accessible confirmation dialog for consequential hub actions.
+    // The native <dialog> provides modality, a focus trap, Escape and a backdrop;
+    // an async onConfirm runs with both buttons disabled so an action can't be
+    // double-submitted or mis-clicked while the approvals list rebuilds under the
+    // pointer. A thrown message surfaces in a role="alert" region for retry; an
+    // error marked `dismiss` closes the dialog and runs `afterDismiss` instead
+    // (e.g. to refocus the page's TOTP field, which is inert while the dialog is
+    // open). Body text is set via textContent, so interpolated values can't
+    // inject markup.
+    const confirmDialog = document.getElementById("confirmDialog");
+    const confirmTitleEl = document.getElementById("confirmTitle");
+    const confirmBodyEl = document.getElementById("confirmBody");
+    const confirmErrorEl = document.getElementById("confirmError");
+    const confirmOkBtn = document.getElementById("confirmOk");
+    const confirmCancelBtn = document.getElementById("confirmCancel");
+    let confirmResolver = null;
+    let confirmBusy = false;
+    let confirmOnConfirm = null;
+    let confirmActiveId = 0;
+    let confirmInitiatedCloses = 0;
+    let confirmDismissedWhileBusy = false;
+
+    function confirmSetBusy(on) {
+      confirmBusy = on;
+      confirmOkBtn.disabled = on;
+      confirmCancelBtn.disabled = on;
+      confirmOkBtn.setAttribute("aria-busy", on ? "true" : "false");
+      confirmOkBtn.textContent = on ? confirmOkBtn.dataset.busyLabel : confirmOkBtn.dataset.idleLabel;
+      if (on) confirmDialog.setAttribute("closedby", "none");
+      else confirmDialog.removeAttribute("closedby");
+    }
+
+    function confirmFinish(value) {
+      if (!confirmResolver) return;
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      confirmOnConfirm = null;
+      confirmBusy = false;
+      if (confirmDialog.open) { confirmInitiatedCloses += 1; confirmDialog.close(); }
+      resolve(value);
+    }
+
+    confirmCancelBtn.addEventListener("click", () => { if (!confirmBusy) confirmFinish(false); });
+    confirmDialog.addEventListener("cancel", (e) => { e.preventDefault(); if (!confirmBusy) confirmFinish(false); });
+    confirmDialog.addEventListener("click", (e) => { if (!confirmBusy && e.target === confirmDialog) confirmFinish(false); });
+    confirmDialog.addEventListener("close", () => {
+      if (confirmInitiatedCloses > 0) { confirmInitiatedCloses -= 1; return; }
+      if (!confirmResolver) return;
+      if (confirmBusy) { confirmDismissedWhileBusy = true; return; }
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      confirmOnConfirm = null;
+      resolve(false);
+    });
+    confirmOkBtn.addEventListener("click", () => {
+      if (confirmBusy) return;
+      if (typeof confirmOnConfirm !== "function") { confirmFinish(true); return; }
+      const myId = confirmActiveId;
+      const fn = confirmOnConfirm;
+      confirmErrorEl.hidden = true;
+      confirmErrorEl.textContent = "";
+      confirmDismissedWhileBusy = false;
+      confirmSetBusy(true);
+      Promise.resolve().then(fn).then(() => {
+        if (myId !== confirmActiveId || !confirmBusy) return;
+        confirmFinish(true);
+      }).catch((err) => {
+        if (myId !== confirmActiveId || !confirmBusy) return;
+        if (confirmDismissedWhileBusy) { confirmFinish(false); return; }
+        if (err && err.dismiss) {
+          const after = (typeof err.afterDismiss === "function") ? err.afterDismiss : null;
+          confirmFinish(false);
+          if (after) { try { after(); } catch (_e) {} }
+          return;
+        }
+        confirmSetBusy(false);
+        confirmErrorEl.textContent = (err && err.message) || "Something went wrong. Please try again.";
+        confirmErrorEl.hidden = false;
+        confirmOkBtn.focus();
+      });
+    });
+
+    function confirmAction(opts) {
+      opts = opts || {};
+      if (confirmBusy) return Promise.resolve(false);
+      if (confirmResolver) {
+        const stale = confirmResolver;
+        confirmResolver = null;
+        if (confirmDialog.open) { confirmInitiatedCloses += 1; confirmDialog.close(); }
+        stale(false);
+      }
+      confirmBusy = false;
+      confirmDismissedWhileBusy = false;
+      confirmActiveId += 1;
+      confirmOnConfirm = typeof opts.onConfirm === "function" ? opts.onConfirm : null;
+      confirmTitleEl.textContent = opts.title || "Confirm action";
+      confirmBodyEl.textContent = opts.body || "";
+      confirmBodyEl.hidden = !opts.body;
+      confirmErrorEl.hidden = true;
+      confirmErrorEl.textContent = "";
+      confirmDialog.removeAttribute("closedby");
+      const danger = opts.danger !== false;
+      confirmDialog.setAttribute("role", danger ? "alertdialog" : "dialog");
+      confirmOkBtn.className = "btn " + (opts.tone === "primary" ? "primary" : "danger");
+      const idleLabel = opts.confirmLabel || "Confirm";
+      confirmOkBtn.dataset.idleLabel = idleLabel;
+      confirmOkBtn.dataset.busyLabel = opts.busyLabel || "Working…";
+      confirmOkBtn.textContent = idleLabel;
+      confirmOkBtn.disabled = false;
+      confirmOkBtn.setAttribute("aria-busy", "false");
+      confirmCancelBtn.textContent = opts.cancelLabel || "Cancel";
+      confirmCancelBtn.disabled = false;
+      return new Promise((resolve) => {
+        confirmResolver = resolve;
+        confirmDialog.showModal();
+        (danger ? confirmCancelBtn : confirmOkBtn).focus();
+      });
+    }
+
     async function refreshAll() {
       const [pRes, aRes, cRes, sRes, dRes] = await Promise.all([
         fetch("/policy/state"),
@@ -997,14 +1141,17 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           const actions = document.createElement("div");
           actions.style.display = "flex";
           actions.style.gap = "8px";
+          const apLabel = `${ap.action} from ${ap.actor}`;
           const btnApprove = document.createElement("button");
           btnApprove.className = "btn primary";
           btnApprove.textContent = "Approve";
-          btnApprove.onclick = () => resolveApproval(ap.approval_id, "approve");
+          btnApprove.setAttribute("aria-label", `Approve ${apLabel}`);
+          btnApprove.onclick = () => confirmApproval(ap, "approve");
           const btnDeny = document.createElement("button");
           btnDeny.className = "btn danger";
           btnDeny.textContent = "Deny";
-          btnDeny.onclick = () => resolveApproval(ap.approval_id, "deny");
+          btnDeny.setAttribute("aria-label", `Deny ${apLabel}`);
+          btnDeny.onclick = () => confirmApproval(ap, "deny");
           actions.append(btnApprove, btnDeny);
           row.append(info, actions);
           box.appendChild(row);
@@ -1067,16 +1214,44 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       }
     }
 
+    // Approvals run a policy-gated action; a one-click Approve/Deny on a list
+    // that rebuilds every 5 s risked confirming the wrong row. Each decision now
+    // goes through the shared confirm dialog, which names the action and actor
+    // and disables itself while the POST is in flight.
+    function confirmApproval(ap, verb) {
+      const isApprove = verb === "approve";
+      return confirmAction({
+        title: isApprove ? "Approve this action?" : "Deny this action?",
+        body: `${isApprove ? "Approve and run" : "Deny"} ${ap.action} (${ap.action_class}) `
+          + `requested by ${ap.actor}${ap.summary ? ` — ${ap.summary}` : ""}.`,
+        confirmLabel: isApprove ? "Approve" : "Deny",
+        busyLabel: isApprove ? "Approving…" : "Denying…",
+        danger: true,
+        tone: isApprove ? "primary" : "danger",
+        onConfirm: () => resolveApproval(ap.approval_id, verb),
+      });
+    }
+
     async function resolveApproval(id, verb) {
       const r = await fetch(`/approvals/${encodeURIComponent(id)}/${verb}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(activeStepUpPayload())
       });
-      const data = await r.json();
+      const data = await r.json().catch(() => ({}));
       if (!r.ok) {
-        showToast(data.detail || "Step-up TOTP or Passkey verification required");
-        return;
+        // Throw so the confirm dialog shows the reason inline and stays open for
+        // retry. A 401 (missing/stale step-up) can't be fixed inside the modal —
+        // the TOTP field is inert while it's open — so close and refocus it.
+        const err = new Error(data.detail || "Step-up TOTP or Passkey verification required");
+        if (r.status === 401) {
+          err.dismiss = true;
+          err.afterDismiss = () => {
+            totpInput.focus();
+            showToast("Enter a fresh 6-digit TOTP code above, then run the action again.");
+          };
+        }
+        throw err;
       }
       showToast(`Approval ${id} marked ${data.status}`);
       totpInput.value = "";

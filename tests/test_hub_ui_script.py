@@ -88,3 +88,58 @@ def test_filled_buttons_meet_text_contrast(ui_script):
         assert len(set(re.findall(rf"{name}:\s*(#[0-9a-fA-F]{{3,6}})", ui_script))) == 1
     assert re.search(r"\.btn\.primary\s*\{[^}]*background:\s*var\(--cp-fill-accent\)", ui_script)
     assert re.search(r"\.btn\.danger\s*\{[^}]*background:\s*var\(--cp-fill-danger\)", ui_script)
+
+
+# --- Shared confirm dialog on hub approvals (UI audit A-I1, cross-app fix #5) ---
+
+
+def test_confirm_dialog_markup_is_present(ui_script):
+    # A single native <dialog> backs every confirmation, with a labelled title /
+    # body, a live-region error, and Cancel / Confirm controls.
+    assert 'id="confirmDialog"' in ui_script
+    assert 'aria-labelledby="confirmTitle"' in ui_script
+    assert 'aria-describedby="confirmBody"' in ui_script
+    assert 'id="confirmError"' in ui_script and 'role="alert"' in ui_script
+    assert 'id="confirmOk"' in ui_script and 'id="confirmCancel"' in ui_script
+
+
+def test_approvals_are_confirmed_before_they_resolve(ui_script):
+    # The Approve / Deny buttons must NOT call resolveApproval directly (a
+    # one-click decision on a list that rebuilds every 5 s). They go through the
+    # shared confirm dialog, which owns the resolve call via onConfirm.
+    assert "confirmApproval(ap, \"approve\")" in ui_script
+    assert "confirmApproval(ap, \"deny\")" in ui_script
+    assert ".onclick = () => resolveApproval(" not in ui_script
+    assert "onConfirm: () => resolveApproval(ap.approval_id, verb)" in ui_script
+    assert "confirmAction({" in ui_script
+
+
+def test_approval_buttons_name_their_target(ui_script):
+    # WCAG 2.5.3 Label in Name: the accessible name leads with the visible word
+    # and names the action + actor.
+    assert "`Approve ${apLabel}`" in ui_script
+    assert "`Deny ${apLabel}`" in ui_script
+    assert "const apLabel = `${ap.action} from ${ap.actor}`" in ui_script
+
+
+def test_confirm_dialog_disables_itself_while_in_flight(ui_script):
+    handler = ui_script[ui_script.index("function confirmSetBusy"):]
+    handler = handler[: handler.index("function confirmFinish")]
+    # Both buttons disable and the confirm button shows a busy state while the
+    # action runs, so it can't be double-submitted.
+    assert "confirmOkBtn.disabled = on" in handler
+    assert "confirmCancelBtn.disabled = on" in handler
+    assert 'aria-busy' in handler
+
+
+def test_resolveApproval_surfaces_failures_and_dismisses_on_step_up(ui_script):
+    fn = ui_script[ui_script.index("async function resolveApproval"):]
+    fn = fn[: fn.index("\n    bar.addEventListener") if "\n    bar.addEventListener" in fn else len(fn)]
+    # Failures throw (so the dialog shows them inline) instead of a vanishing
+    # toast; a 401 step-up closes the dialog and refocuses the page TOTP field.
+    assert "throw err" in fn
+    assert "r.status === 401" in fn
+    assert "err.dismiss = true" in fn
+    assert "totpInput.focus()" in fn
+    # Success is still only reported after the hub accepted the request.
+    assert fn.index(".ok") < fn.index("marked")
