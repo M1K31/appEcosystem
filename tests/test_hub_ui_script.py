@@ -124,6 +124,30 @@ def test_approval_buttons_name_their_target(ui_script):
     assert "const apLabel = `${ap.action} from ${ap.actor}`" in ui_script
 
 
+def test_approval_failure_shows_inline_and_401_refocuses_totp(ui_script):
+    fn = ui_script[ui_script.index("async function resolveApproval"):]
+    fn = fn[: fn.index('bar.addEventListener("ecosystem-manage-restrictions"')]
+    # Every failed response throws so the confirm dialog shows it inline and
+    # stays open for retry (not a silent close that looks like success).
+    assert "throw err" in fn
+    # Reported once: the notice is captured via onFailure, not raised separately.
+    assert "onFailure:" in fn
+    assert "failureMessage" in fn
+    # A 401 step-up closes the dialog (dismiss) and refocuses the TOTP field.
+    assert "res.status === 401" in fn
+    assert "err.dismiss = true" in fn
+    assert "totpInput.focus()" in fn
+    # Success is still only reported after the hub accepted the request.
+    assert fn.index("res.ok") < fn.index("marked")
+
+
+def test_postAction_failure_result_includes_the_http_status(ui_script):
+    post = ui_script[ui_script.index("async function postAction"): ui_script.index("function activeStepUpPayload")]
+    # The adapter needs the status to distinguish a 401 step-up from other failures.
+    assert "status: r.status" in post
+    assert "status: 0" in post  # network failure: no HTTP status
+
+
 def test_confirm_dialog_restores_focus_when_the_opener_is_detached(ui_script):
     # The approvals list rebuilds every 5 s, so the button that opened the dialog
     # can be detached by the time it closes. Native <dialog> restoration targets

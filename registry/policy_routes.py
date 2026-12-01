@@ -1099,18 +1099,18 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         });
       } catch (_err) {
         fail(describeFailure(label, {}));
-        return { ok: false, data: {} };
+        return { ok: false, data: {}, status: 0 };
       }
       const r = res.r;
       if (!r.ok) {
         const data = res.data && typeof res.data === "object" ? res.data : {};
         const detail = typeof data.detail === "string" && data.detail ? data.detail : (o.hint || "");
         fail(describeFailure(label, { status: r.status, detail }));
-        return { ok: false, data };
+        return { ok: false, data, status: r.status };
       }
       if (!res.data || typeof res.data !== "object") {
         fail(label + " was NOT confirmed: the hub sent a reply that could not be read.");
-        return { ok: false, data: {} };
+        return { ok: false, data: {}, status: r.status };
       }
       // Confirmed: an earlier failure of this same action no longer applies.
       if (noticesLoaded && o.action) {
@@ -1551,15 +1551,32 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
 
     async function resolveApproval(ap, verb) {
       const label = (verb === "approve" ? "Approval of " : "Denial of ") + ap.action;
+      let failureMessage = "";
       const res = await postAction(
         label,
         `/approvals/${encodeURIComponent(ap.approval_id)}/${verb}`,
         activeStepUpPayload(),
-        // One key per approval: approving B must not clear A's failure.
-        { action: "approval:" + ap.approval_id, hint: "Step-up TOTP or Passkey verification required" }
+        {
+          // One key per approval: approving B must not clear A's failure.
+          action: "approval:" + ap.approval_id,
+          hint: "Step-up TOTP or Passkey verification required",
+          // The confirm dialog shows the failure inline, so capture it here
+          // instead of raising a separate notice — each failure is reported once.
+          onFailure: (message) => { failureMessage = message; },
+        }
       );
       if (!res.ok) {
-        return;
+        // Throw so the confirm dialog shows the reason inline and stays open for
+        // retry (keeping the "unconfirmed" wording a network failure produced).
+        // A 401 (missing/stale step-up) can't be fixed inside the modal — the
+        // TOTP field is inert while it is open — so close the dialog and refocus it.
+        const err = new Error(failureMessage || "The hub did not accept the request. Please try again.");
+        if (res.status === 401) {
+          err.message = "Step-up required: enter a fresh TOTP or Passkey code above, then run the action again.";
+          err.dismiss = true;
+          err.afterDismiss = () => { totpInput.focus(); };
+        }
+        throw err;
       }
       notify(`Approval ${ap.approval_id} marked ${res.data.status}`);
       totpInput.value = "";
