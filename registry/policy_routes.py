@@ -1185,6 +1185,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     let confirmActiveId = 0;
     let confirmInitiatedCloses = 0;
     let confirmDismissedWhileBusy = false;
+    let confirmRestoreFocus = null;
 
     function confirmSetBusy(on) {
       confirmBusy = on;
@@ -1196,6 +1197,22 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       else confirmDialog.removeAttribute("closedby");
     }
 
+    // Native <dialog> restores focus to the element that opened it. The
+    // approvals list rebuilds every 5 s, so that opener can be detached by the
+    // time the dialog closes, dropping focus to <body>. When that happens, put
+    // focus back on the current control for this request (or a stable fallback)
+    // rather than losing the keyboard user's place; when the opener is still
+    // connected, native restoration already handled it and this is a no-op.
+    function confirmMaybeRestoreFocus() {
+      const restore = confirmRestoreFocus;
+      confirmRestoreFocus = null;
+      if (!restore) return;
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        try { restore(); } catch (_e) {}
+      }
+    }
+
     function confirmFinish(value) {
       if (!confirmResolver) return;
       const resolve = confirmResolver;
@@ -1204,6 +1221,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       confirmBusy = false;
       if (confirmDialog.open) { confirmInitiatedCloses += 1; confirmDialog.close(); }
       resolve(value);
+      confirmMaybeRestoreFocus();
     }
 
     confirmCancelBtn.addEventListener("click", () => { if (!confirmBusy) confirmFinish(false); });
@@ -1217,6 +1235,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       confirmResolver = null;
       confirmOnConfirm = null;
       resolve(false);
+      confirmMaybeRestoreFocus();
     });
     confirmOkBtn.addEventListener("click", () => {
       if (confirmBusy) return;
@@ -1257,6 +1276,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       }
       confirmBusy = false;
       confirmDismissedWhileBusy = false;
+      confirmRestoreFocus = typeof opts.restoreFocus === "function" ? opts.restoreFocus : null;
       confirmActiveId += 1;
       confirmOnConfirm = typeof opts.onConfirm === "function" ? opts.onConfirm : null;
       confirmTitleEl.textContent = opts.title || "Confirm action";
@@ -1495,6 +1515,15 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         busyLabel: isApprove ? "Approving…" : "Denying…",
         danger: true,
         tone: isApprove ? "primary" : "danger",
+        restoreFocus: () => {
+          // The opening button may have been detached by a list refresh; put
+          // focus on the current control for this approval, or a stable fallback.
+          const row = document.querySelector(
+            `#approvalsList .item[data-approval-id="${CSS.escape(approvalId)}"]`
+          );
+          const btn = row && row.querySelector("button:not([disabled])");
+          (btn || totpInput).focus();
+        },
         onConfirm: async () => {
           if (resolvingApprovals.has(approvalId)) return;
           resolvingApprovals.add(approvalId);

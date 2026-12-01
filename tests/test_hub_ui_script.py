@@ -124,6 +124,19 @@ def test_approval_buttons_name_their_target(ui_script):
     assert "const apLabel = `${ap.action} from ${ap.actor}`" in ui_script
 
 
+def test_confirm_dialog_restores_focus_when_the_opener_is_detached(ui_script):
+    # The approvals list rebuilds every 5 s, so the button that opened the dialog
+    # can be detached by the time it closes. Native <dialog> restoration targets
+    # the detached opener, dropping focus to <body>; the page must then focus the
+    # current control for that approval (or a fallback) instead of losing place.
+    assert "function confirmMaybeRestoreFocus" in ui_script
+    assert "active === document.body" in ui_script
+    assert "restoreFocus:" in ui_script
+    # The restore target is the current row's enabled control for this approval.
+    assert '#approvalsList .item[data-approval-id="${CSS.escape(approvalId)}"]' in ui_script
+    assert '(btn || totpInput).focus()' in ui_script
+
+
 def test_confirm_dialog_disables_itself_while_in_flight(ui_script):
     handler = ui_script[ui_script.index("function confirmSetBusy"):]
     handler = handler[: handler.index("function confirmFinish")]
