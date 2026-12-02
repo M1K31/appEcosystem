@@ -97,3 +97,8 @@ STATUS.md
 
 # npm pack artifacts — regenerable, never commit
 *.tgz
+
+# Obsidian knowledge vault (local tool; complements the Project Ledger).
+# Lives at appEcosystem/appEcosystem/ and symlinks docs from the sibling repos;
+# kept out of this (public) repo and the PR workflow.
+/appEcosystem/
