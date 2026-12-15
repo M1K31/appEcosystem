@@ -138,7 +138,9 @@ class ProviderRouter:
             return wanted
 
         if wanted and wanted in installed:
-            return wanted
+            # The user's pinned model now reaches security analysis too, so an
+            # installed model is checked the same way a fallback is.
+            return self._warn_if_weak(wanted, task)
 
         if installed:
             selected = self.profile.selected_model

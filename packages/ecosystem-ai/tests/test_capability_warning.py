@@ -94,3 +94,14 @@ async def test_parameter_size_flows_from_the_provider():
     prov = _Ollama([("tinyllama:1.1b", "1.1B")])
     listed = await prov.list_models()
     assert listed[0].parameter_size == "1.1B"
+
+
+@pytest.mark.asyncio
+async def test_an_installed_pinned_model_is_checked_for_security():
+    """A small model the user pinned reaches security analysis directly (it is
+    installed, so no fallback happens); it must still get the verdict."""
+    prov = _Ollama([("tinyllama:1.1b", "1.1B")])
+    r = _router(prov)
+    model = await r._ensure_local_model(prov, "tinyllama:1.1b", task="security")
+    assert model == "tinyllama:1.1b"
+    assert r.last_capability["level"] == "inadequate"
