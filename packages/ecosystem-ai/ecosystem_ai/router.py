@@ -32,11 +32,24 @@ class ProviderRouter:
         # Most recent capability verdict, for callers that surface it.
         self.last_capability: Optional[dict] = None
 
+    # Task names callers use that the profile stores under another key.
+    _TASK_MODEL_KEYS = {"security": "security_analyst"}
+    # Tasks that need a specialised model, so the user's chosen chat model is
+    # never substituted for them: an embedding or vision call to a text model
+    # fails or returns nonsense.
+    _SPECIALISED_TASKS = frozenset({"embed", "vision"})
+
     def resolve_model(self, task: str = "chat") -> str:
         """Resolve the model for a task: explicit task model → selected_model →
-        hardware-tier default. 'auto' resolves to the tier's recommended model."""
-        model = self.profile.task_models.get(task, "auto")
-        if (not model or model == "auto") and task == "chat":
+        hardware-tier default. 'auto' resolves to the tier's recommended model.
+
+        selected_model is the model the user picked in any ecosystem app, so it
+        applies to every text task (chat, security analysis, ...) that has no
+        model of its own; only specialised tasks (embed, vision) are exempt.
+        """
+        key = self._TASK_MODEL_KEYS.get(task, task)
+        model = self.profile.task_models.get(key, "auto")
+        if (not model or model == "auto") and key not in self._SPECIALISED_TASKS:
             model = self.profile.selected_model
         if not model or model == "auto":
             model = recommended_model(self.tier) if self.tier is not None else ""
@@ -125,7 +138,9 @@ class ProviderRouter:
             return wanted
 
         if wanted and wanted in installed:
-            return wanted
+            # The user's pinned model now reaches security analysis too, so an
+            # installed model is checked the same way a fallback is.
+            return self._warn_if_weak(wanted, task)
 
         if installed:
             selected = self.profile.selected_model
