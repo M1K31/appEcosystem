@@ -78,6 +78,15 @@ def test_client_declares_its_auth_dependency():
     )
 
 
+def test_umbrella_requires_a_hub_with_known_device_ids():
+    """registry/commands.py passes known_device_ids to policy_target, which hub
+    0.3.0 on PyPI rejects with a TypeError. The floor must exclude it, or pip can
+    leave an already-installed 0.3.0 in place under a newer registry."""
+    deps = _project(DISTRIBUTIONS["appecosystem"])["dependencies"]
+    floor = next(d for d in deps if d.startswith("appecosystem-hub")).split(">=", 1)[1]
+    assert tuple(int(p) for p in floor.split(".")) >= (0, 3, 1), floor
+
+
 def test_declared_version_matches_the_runtime_version():
     """ecosystem_client.__version__ drifted from its pyproject once already
     (0.1.0 vs 0.3.1), so anything reporting the runtime version named a release
