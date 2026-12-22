@@ -19,7 +19,7 @@ from .lock import SingleHostLock, default_hub_lock_path
 from .outbox import DurableOutbox, default_outbox_path
 from .runtime import HubRole, HubRuntime
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "Accepted",

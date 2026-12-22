@@ -87,17 +87,21 @@ def test_umbrella_requires_a_hub_with_known_device_ids():
     assert tuple(int(p) for p in floor.split(".")) >= (0, 3, 1), floor
 
 
-def test_declared_version_matches_the_runtime_version():
+@pytest.mark.parametrize("package_dir,init", [
+    ("packages/ecosystem-client", "ecosystem_client/__init__.py"),
+    ("packages/ecosystem-ai", "packages/ecosystem-ai/ecosystem_ai/__init__.py"),
+    ("packages/ecosystem-hub", "packages/ecosystem-hub/ecosystem_hub/__init__.py"),
+])
+def test_declared_version_matches_the_runtime_version(package_dir, init):
     """ecosystem_client.__version__ drifted from its pyproject once already
     (0.1.0 vs 0.3.1), so anything reporting the runtime version named a release
     that never shipped."""
-    declared = _project(DISTRIBUTIONS["appecosystem-client"])["version"]
-    init = (REPO / "ecosystem_client/__init__.py").read_text()
-    for line in init.splitlines():
+    declared = _project(REPO / package_dir / "pyproject.toml")["version"]
+    for line in (REPO / init).read_text().splitlines():
         if line.startswith("__version__"):
             runtime = line.split("=", 1)[1].strip().strip('"').strip("'")
             assert runtime == declared, (
                 f"pyproject says {declared}, __init__ says {runtime}"
             )
             return
-    pytest.fail("no __version__ found in ecosystem_client/__init__.py")
+    pytest.fail(f"no __version__ found in {init}")
