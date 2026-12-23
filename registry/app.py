@@ -152,7 +152,7 @@ async def lifespan(app: FastAPI):
     data_dir = os.path.dirname(persistence_path) or "data"
 
     # ECO-02 & ECO-03: Validate config & pairing identity BEFORE starting background tasks
-    from .discovery import EcosystemDiscovery
+    from .discovery import EcosystemDiscovery, announce_host
     from .pairing import NodePairingManager
     from .storage_compactor import EdgeStorageCompactor, StorageCompactionScheduler
 
@@ -168,21 +168,25 @@ async def lifespan(app: FastAPI):
     except ValueError as exc:
         raise ValueError(f"ECOSYSTEM_VRAM_MONITOR_INTERVAL must be a number, got {raw_vram_interval!r}") from exc
 
+    registry_cfg: dict = {}
+    try:
+        import yaml
+        cfg_path = os.environ.get("ECOSYSTEM_CONFIG") or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ecosystem.yaml"
+        )
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, encoding="utf-8") as fh:
+                registry_cfg = dict((yaml.safe_load(fh) or {}).get("registry") or {})
+    except Exception:
+        registry_cfg = {}
+
     raw_port = os.environ.get("ECOSYSTEM_PORT")
     if raw_port is not None:
         registry_port = int(raw_port)
     else:
-        registry_port = 8500
         try:
-            import yaml
-            cfg_path = os.environ.get("ECOSYSTEM_CONFIG") or os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ecosystem.yaml"
-            )
-            if os.path.isfile(cfg_path):
-                with open(cfg_path, encoding="utf-8") as fh:
-                    cfg_data = yaml.safe_load(fh) or {}
-                registry_port = int((cfg_data.get("registry") or {}).get("port") or 8500)
-        except Exception:
+            registry_port = int(registry_cfg.get("port") or 8500)
+        except (TypeError, ValueError):
             registry_port = 8500
 
     pairing_dir = os.environ.get("ECOSYSTEM_PAIRING_DIR") or os.path.join(data_dir, "pairing")
@@ -287,14 +291,23 @@ async def lifespan(app: FastAPI):
     if closed:
         logger.info("%d command(s) closed because their approval had been denied or had expired", closed)
 
-    # ECO-02: Advertise hub fingerprint & pairing readiness over mDNS (opt-out via ECOSYSTEM_DISABLE_MDNS=1)
+    # ECO-02: Advertise hub fingerprint & pairing readiness over mDNS (opt-out via ECOSYSTEM_DISABLE_MDNS=1).
+    # A hub that listens only on this machine is not announced: nobody else could reach it.
+    mdns_host = announce_host(str(registry_cfg.get("host") or ""))
     discovery = EcosystemDiscovery(
         registry_port=registry_port,
+        host=mdns_host,
         hub_fingerprint=pairing_manager.hub_fingerprint,
         pairing_enabled=True,
     )
     if os.environ.get("ECOSYSTEM_DISABLE_MDNS", "").strip().lower() not in ("1", "true", "yes"):
-        await discovery.start()
+        if mdns_host:
+            await discovery.start()
+        else:
+            logger.info(
+                "mDNS: not announced, the hub listens on this machine only "
+                "(set ECOSYSTEM_MODE=lan or ECOSYSTEM_REGISTRY_HOST to announce it)"
+            )
 
     # ECO-03: Start periodic SQLite WAL compaction & offline event log archival
     await compaction_scheduler.start()

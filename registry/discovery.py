@@ -1,10 +1,38 @@
 """Zeroconf mDNS service announcement and discovery with static config fallback."""
 
+import ipaddress
 import logging
+import os
 import socket
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+def announce_host(configured_host: Optional[str] = None) -> Optional[str]:
+    """Address to announce over mDNS, or None when other devices can't reach the hub.
+
+    The app is not told which address its server listens on, so this follows the
+    settings the launchers use: ECOSYSTEM_REGISTRY_HOST, then the deployment mode
+    (ECOSYSTEM_BIND_HOST / ECOSYSTEM_MODE), then ``registry.host`` from ecosystem.yaml.
+    """
+    from ecosystem_client import topology
+
+    bind = os.environ.get("ECOSYSTEM_REGISTRY_HOST", "").strip()
+    if not bind:
+        bind = topology.bind_host()
+        if topology.is_loopback(bind):
+            bind = (configured_host or "").strip() or bind
+    try:
+        address = ipaddress.ip_address(bind)
+    except ValueError:  # a host name
+        address = None
+        if topology.is_loopback(bind):
+            return None
+    if address is not None and not address.is_unspecified:
+        return None if address.is_loopback else bind
+    lan_host = topology.detect_lan_ip()
+    return None if topology.is_loopback(lan_host) else lan_host
 
 
 class EcosystemDiscovery:
@@ -30,7 +58,6 @@ class EcosystemDiscovery:
         self.hub_fingerprint = hub_fingerprint
         self.pairing_enabled = pairing_enabled
         self._zeroconf = None
-        self._service_info = None
 
     def build_txt_properties(self) -> dict[bytes, bytes]:
         """Build mDNS TXT properties advertising registry role and ECDSA public key fingerprint."""
@@ -44,42 +71,54 @@ class EcosystemDiscovery:
         return props
 
     async def start(self) -> None:
-        """Start mDNS announcement."""
-        try:
-            from zeroconf import ServiceInfo, Zeroconf
+        """Start mDNS announcement.
 
-            self._zeroconf = Zeroconf()
-            self._service_info = ServiceInfo(
+        Uses Zeroconf's async API: its blocking methods wait on the running event
+        loop, so calling them from here stalls the hub for about 10 s and then
+        reports a failure.
+        """
+        try:
+            from zeroconf import ServiceInfo
+            from zeroconf.asyncio import AsyncZeroconf
+
+            self._zeroconf = AsyncZeroconf()
+            service_info = ServiceInfo(
                 self.SERVICE_TYPE,
                 f"ecosystem-registry.{self.SERVICE_TYPE}",
-                addresses=[socket.inet_aton(self.host)],
+                parsed_addresses=[self.host],
                 port=self.registry_port,
                 properties=self.build_txt_properties(),
             )
-            self._zeroconf.register_service(self._service_info)
+            # The first await registers the service, the second waits for the
+            # announcement to be sent.
+            await (await self._zeroconf.async_register_service(service_info))
             logger.info(
                 f"mDNS: Announced ecosystem registry at {self.host}:{self.registry_port}"
             )
         except ImportError:
             logger.warning("zeroconf not installed - mDNS disabled, using static config fallback")
         except Exception as e:
-            logger.warning(f"mDNS announcement failed: {e} - using static config fallback")
+            # repr, not str: several Zeroconf errors have no message.
+            logger.warning(f"mDNS announcement failed: {e!r} - using static config fallback")
 
     async def stop(self) -> None:
-        """Stop mDNS announcement."""
-        if self._zeroconf and self._service_info:
-            try:
-                self._zeroconf.unregister_service(self._service_info)
-                self._zeroconf.close()
-                logger.info("mDNS: Unregistered ecosystem registry")
-            except Exception as e:
-                logger.warning(f"mDNS cleanup error: {e}")
+        """Withdraw the announcement, if any, and close Zeroconf."""
+        zc, self._zeroconf = self._zeroconf, None
+        if zc is None:
+            return
+        try:
+            await zc.async_close()  # also unregisters the service
+            logger.info("mDNS: Unregistered ecosystem registry")
+        except Exception as e:
+            logger.warning(f"mDNS cleanup error: {e!r}")
 
     def discover_services(self) -> list[dict]:
         """
         Discover ecosystem services via mDNS browse.
 
         Returns a list of dicts with name, host, port for each discovered service.
+
+        Blocks for about 2 s: from async code, call it with ``asyncio.to_thread``.
         """
         discovered = []
         try:
