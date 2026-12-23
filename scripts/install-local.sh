@@ -107,6 +107,7 @@ case "$OS" in
   <key>EnvironmentVariables</key><dict>
     <key>ECOSYSTEM_CONFIG</key><string>$CONFIG</string>
     <key>ECOSYSTEM_MODE</key><string>$MODE</string>
+    <key>ECOSYSTEM_REGISTRY_HOST</key><string>$BIND</string>
     <key>ECOSYSTEM_REGISTRY_FILE</key><string>$DATA/registry.json</string>
     <key>ECOSYSTEM_AI_PROFILE_FILE</key><string>$DATA/ai_profile.json</string>
   </dict>
@@ -127,6 +128,7 @@ PLIST_EOF
     UNIT="/etc/systemd/system/ecosystem-registry.service"
     manual_start() {
         echo "    Run it directly with:"
+        echo "      ECOSYSTEM_REGISTRY_HOST=$BIND \\"
         echo "      ECOSYSTEM_REGISTRY_FILE=$DATA/registry.json \\"
         echo "      ECOSYSTEM_AI_PROFILE_FILE=$DATA/ai_profile.json \\"
         echo "      $VENV/bin/python -m uvicorn registry.app:app --host $BIND --port $PORT"
@@ -150,6 +152,7 @@ User=$USER_NAME
 WorkingDirectory=$PREFIX
 Environment=ECOSYSTEM_CONFIG=$CONFIG
 Environment=ECOSYSTEM_MODE=$MODE
+Environment=ECOSYSTEM_REGISTRY_HOST=$BIND
 Environment=ECOSYSTEM_REGISTRY_FILE=$DATA/registry.json
 Environment=ECOSYSTEM_AI_PROFILE_FILE=$DATA/ai_profile.json
 ExecStart=$VENV/bin/python -m uvicorn registry.app:app --host $BIND --port $PORT

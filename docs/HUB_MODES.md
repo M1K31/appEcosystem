@@ -59,7 +59,13 @@ When multiple hub candidates run on the same local network, role resolution foll
 ## 2. Discovery & Transport
 
 - **mDNS / ZeroConf**: Peer discovery uses Zeroconf with type `_ecosystem._tcp.local.`. Services advertise their HTTP base URL, capability tags, and protocol versions.
-  The hub announces itself only when it is bound to the network (`ECOSYSTEM_REGISTRY_HOST`, `ECOSYSTEM_MODE=lan`, or `registry.host` in `ecosystem.yaml`); a hub that listens on loopback stays silent. `ECOSYSTEM_DISABLE_MDNS=1` turns announcements off entirely.
+  The hub announces itself only when other devices can reach it; a hub that listens on loopback stays silent. It learns its address from `ECOSYSTEM_REGISTRY_HOST`, which every launcher passes to it. What decides that address depends on the launcher:
+  - `ecosystem start` and `ecosystem install`: `ECOSYSTEM_REGISTRY_HOST`, then `registry.host` in `ecosystem.yaml`. `ECOSYSTEM_MODE` has no effect.
+  - `scripts/install-local.sh` and the Windows service: `ECOSYSTEM_REGISTRY_HOST`, then `0.0.0.0` when `ECOSYSTEM_MODE=lan`, otherwise `127.0.0.1`. `registry.host` has no effect.
+  - A sidecar started by an app: the host in its registry URL.
+  - Running `uvicorn` by hand: set `ECOSYSTEM_REGISTRY_HOST` to match `--host`, or the hub is not announced.
+
+  `ECOSYSTEM_DISABLE_MDNS=1` turns announcements off entirely.
 - **Direct DNS / Static Fallback**: Nodes accept explicit configuration via `ECOSYSTEM_REGISTRY_URL` or `ECOSYSTEM_HUB_PEERS`.
 - **Authentication**: All inter-service communications are cryptographically signed with HMAC-SHA256 (`X-Ecosystem-Signature`, `X-Ecosystem-Timestamp`, `X-Ecosystem-Nonce`). Replay windows are bounded to 300 seconds.
 

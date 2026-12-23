@@ -132,31 +132,36 @@ def clean_bind_env(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("env", "configured", "expected"),
+    ("bind", "expected"),
     [
-        ({}, None, None),
-        ({}, "127.0.0.1", None),
-        ({}, "localhost", None),
-        ({"ECOSYSTEM_REGISTRY_HOST": "127.0.0.5"}, None, None),
-        ({"ECOSYSTEM_REGISTRY_HOST": "0.0.0.0"}, "127.0.0.1", "192.168.7.7"),
-        ({"ECOSYSTEM_REGISTRY_HOST": "::"}, None, "192.168.7.7"),
-        ({"ECOSYSTEM_REGISTRY_HOST": "192.168.1.20"}, None, "192.168.1.20"),
-        ({"ECOSYSTEM_MODE": "lan"}, "127.0.0.1", "192.168.7.7"),
-        ({}, "0.0.0.0", "192.168.7.7"),
-        # An explicit hub address beats the general mode.
-        ({"ECOSYSTEM_REGISTRY_HOST": "127.0.0.1", "ECOSYSTEM_MODE": "lan"}, None, None),
+        (None, None),
+        ("", None),
+        ("127.0.0.1", None),
+        ("127.0.0.5", None),
+        ("::1", None),
+        ("localhost", None),
+        ("0.0.0.0", "192.168.7.7"),
+        ("::", "192.168.7.7"),
+        ("192.168.1.20", "192.168.1.20"),
+        ("hub.local", "192.168.7.7"),
     ],
 )
-def test_announce_host_only_when_reachable_from_the_network(clean_bind_env, env, configured, expected):
-    for name, value in env.items():
-        clean_bind_env.setenv(name, value)
-    assert announce_host(configured) == expected
+def test_announce_host_only_when_reachable_from_the_network(clean_bind_env, bind, expected):
+    if bind is not None:
+        clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", bind)
+    assert announce_host() == expected
+
+
+def test_lan_mode_alone_does_not_announce(clean_bind_env):
+    # The mode does not say what the server listens on: `ecosystem start` ignores it.
+    clean_bind_env.setenv("ECOSYSTEM_MODE", "lan")
+    assert announce_host() is None
 
 
 def test_announce_host_is_none_when_the_machine_has_no_lan_address(clean_bind_env):
     clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", "0.0.0.0")
     clean_bind_env.setenv("ECOSYSTEM_ADVERTISE_HOST", "127.0.0.1")
-    assert announce_host(None) is None
+    assert announce_host() is None
 
 
 @pytest.mark.parametrize(

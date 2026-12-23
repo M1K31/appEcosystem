@@ -168,25 +168,21 @@ async def lifespan(app: FastAPI):
     except ValueError as exc:
         raise ValueError(f"ECOSYSTEM_VRAM_MONITOR_INTERVAL must be a number, got {raw_vram_interval!r}") from exc
 
-    registry_cfg: dict = {}
-    try:
-        import yaml
-        cfg_path = os.environ.get("ECOSYSTEM_CONFIG") or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ecosystem.yaml"
-        )
-        if os.path.isfile(cfg_path):
-            with open(cfg_path, encoding="utf-8") as fh:
-                registry_cfg = dict((yaml.safe_load(fh) or {}).get("registry") or {})
-    except Exception:
-        registry_cfg = {}
-
     raw_port = os.environ.get("ECOSYSTEM_PORT")
     if raw_port is not None:
         registry_port = int(raw_port)
     else:
+        registry_port = 8500
         try:
-            registry_port = int(registry_cfg.get("port") or 8500)
-        except (TypeError, ValueError):
+            import yaml
+            cfg_path = os.environ.get("ECOSYSTEM_CONFIG") or os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ecosystem.yaml"
+            )
+            if os.path.isfile(cfg_path):
+                with open(cfg_path, encoding="utf-8") as fh:
+                    cfg_data = yaml.safe_load(fh) or {}
+                registry_port = int((cfg_data.get("registry") or {}).get("port") or 8500)
+        except Exception:
             registry_port = 8500
 
     pairing_dir = os.environ.get("ECOSYSTEM_PAIRING_DIR") or os.path.join(data_dir, "pairing")
@@ -293,7 +289,7 @@ async def lifespan(app: FastAPI):
 
     # ECO-02: Advertise hub fingerprint & pairing readiness over mDNS (opt-out via ECOSYSTEM_DISABLE_MDNS=1).
     # A hub that listens only on this machine is not announced: nobody else could reach it.
-    mdns_host = announce_host(str(registry_cfg.get("host") or ""))
+    mdns_host = announce_host()
     discovery = EcosystemDiscovery(
         registry_port=registry_port,
         host=mdns_host,
@@ -305,8 +301,8 @@ async def lifespan(app: FastAPI):
             await discovery.start()
         else:
             logger.info(
-                "mDNS: not announced, the hub listens on this machine only "
-                "(set ECOSYSTEM_MODE=lan or ECOSYSTEM_REGISTRY_HOST to announce it)"
+                "mDNS: not announced, ECOSYSTEM_REGISTRY_HOST does not name an address "
+                "that other devices can reach"
             )
 
     # ECO-03: Start periodic SQLite WAL compaction & offline event log archival

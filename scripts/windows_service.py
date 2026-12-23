@@ -35,6 +35,8 @@ def _runtime_env() -> tuple[Path, dict[str, str], str, int]:
 
     mode = env.get("ECOSYSTEM_MODE", "local")
     bind_host = env.get("ECOSYSTEM_REGISTRY_HOST") or ("0.0.0.0" if mode == "lan" else "127.0.0.1")
+    # The hub can't see --host; it announces itself over mDNS only for this address.
+    env["ECOSYSTEM_REGISTRY_HOST"] = bind_host
     port = int(env.get("ECOSYSTEM_REGISTRY_PORT", "8500"))
     return repo_root, env, bind_host, port
 

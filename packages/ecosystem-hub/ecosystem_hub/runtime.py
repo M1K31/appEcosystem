@@ -156,6 +156,8 @@ class HubRuntime:
     def _default_spawn_sidecar(self, bind_host: str, port: int) -> subprocess.Popen[Any]:
         repo_root = Path(__file__).resolve().parents[3]
         env = os.environ.copy()
+        # The hub can't see --host; it announces itself over mDNS only for this address.
+        env["ECOSYSTEM_REGISTRY_HOST"] = bind_host
         py_paths = [
             str(repo_root),
             str(repo_root / "auth" / "python"),

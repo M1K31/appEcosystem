@@ -9,26 +9,22 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
-def announce_host(configured_host: Optional[str] = None) -> Optional[str]:
+def announce_host() -> Optional[str]:
     """Address to announce over mDNS, or None when other devices can't reach the hub.
 
-    The app is not told which address its server listens on, so this follows the
-    settings the launchers use: ECOSYSTEM_REGISTRY_HOST, then the deployment mode
-    (ECOSYSTEM_BIND_HOST / ECOSYSTEM_MODE), then ``registry.host`` from ecosystem.yaml.
+    The app can't see which address its server listens on, so every launcher passes
+    it in ECOSYSTEM_REGISTRY_HOST. Without that the hub stays silent: other settings,
+    such as ECOSYSTEM_MODE, don't decide the address for every launcher.
     """
     from ecosystem_client import topology
 
     bind = os.environ.get("ECOSYSTEM_REGISTRY_HOST", "").strip()
-    if not bind:
-        bind = topology.bind_host()
-        if topology.is_loopback(bind):
-            bind = (configured_host or "").strip() or bind
+    if not bind or topology.is_loopback(bind):
+        return None
     try:
         address = ipaddress.ip_address(bind)
     except ValueError:  # a host name
         address = None
-        if topology.is_loopback(bind):
-            return None
     if address is not None and not address.is_unspecified:
         return None if address.is_loopback else bind
     lan_host = topology.detect_lan_ip()
