@@ -142,7 +142,6 @@ def clean_bind_env(monkeypatch):
         ("::1", None),
         ("localhost", None),
         ("0.0.0.0", "192.168.7.7"),
-        ("::", "192.168.7.7"),
         ("192.168.1.20", "192.168.1.20"),
         ("hub.local", "192.168.7.7"),
     ],
@@ -150,6 +149,22 @@ def clean_bind_env(monkeypatch):
 def test_announce_host_only_when_reachable_from_the_network(clean_bind_env, bind, expected):
     if bind is not None:
         clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", bind)
+    assert announce_host() == expected
+
+
+@pytest.mark.parametrize(
+    ("bind", "detected", "expected"),
+    [
+        # "::" accepts IPv6 connections only, and "0.0.0.0" IPv4 only.
+        ("::", "192.168.7.7", None),
+        ("::", "fd00::20", "fd00::20"),
+        ("0.0.0.0", "fd00::20", None),
+        ("0.0.0.0", "192.168.7.7", "192.168.7.7"),
+    ],
+)
+def test_announced_address_is_one_the_listener_accepts(clean_bind_env, bind, detected, expected):
+    clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", bind)
+    clean_bind_env.setenv("ECOSYSTEM_ADVERTISE_HOST", detected)
     assert announce_host() == expected
 
 

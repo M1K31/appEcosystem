@@ -39,6 +39,9 @@ def announce_host() -> Optional[str]:
     lan_address = _parse_ip(lan_host)
     if topology.is_loopback(lan_host) or (lan_address and lan_address.is_loopback):
         return None
+    # A wildcard bind accepts one IP version only: "::" refuses IPv4 connections.
+    if address and lan_address and address.version != lan_address.version:
+        return None
     return lan_host
 
 
