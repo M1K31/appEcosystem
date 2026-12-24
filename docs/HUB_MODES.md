@@ -69,6 +69,8 @@ When multiple hub candidates run on the same local network, role resolution foll
 
   A hub bound to `::` accepts IPv6 connections only, and the detected LAN address is IPv4, so it is announced only when `ECOSYSTEM_ADVERTISE_HOST` names an IPv6 address.
 
+  Announcing and discovering both use IPv4 multicast, even when the announced address is IPv6. On a network without IPv4, set `ECOSYSTEM_REGISTRY_URL` on each app instead.
+
   `ECOSYSTEM_DISABLE_MDNS=1` turns announcements off entirely.
 - **Direct DNS / Static Fallback**: Nodes accept explicit configuration via `ECOSYSTEM_REGISTRY_URL` or `ECOSYSTEM_HUB_PEERS`.
 - **Authentication**: All inter-service communications are cryptographically signed with HMAC-SHA256 (`X-Ecosystem-Signature`, `X-Ecosystem-Timestamp`, `X-Ecosystem-Nonce`). Replay windows are bounded to 300 seconds.
