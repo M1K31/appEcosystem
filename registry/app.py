@@ -289,14 +289,15 @@ async def lifespan(app: FastAPI):
 
     # ECO-02: Advertise hub fingerprint & pairing readiness over mDNS (opt-out via ECOSYSTEM_DISABLE_MDNS=1).
     # A hub that listens only on this machine is not announced: nobody else could reach it.
-    mdns_host = announce_host()
+    mdns_disabled = os.environ.get("ECOSYSTEM_DISABLE_MDNS", "").strip().lower() in ("1", "true", "yes")
+    mdns_host = None if mdns_disabled else await asyncio.to_thread(announce_host)  # may look up a name
     discovery = EcosystemDiscovery(
         registry_port=registry_port,
         host=mdns_host,
         hub_fingerprint=pairing_manager.hub_fingerprint,
         pairing_enabled=True,
     )
-    if os.environ.get("ECOSYSTEM_DISABLE_MDNS", "").strip().lower() not in ("1", "true", "yes"):
+    if not mdns_disabled:
         if mdns_host:
             await discovery.start()
         else:

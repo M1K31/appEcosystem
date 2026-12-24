@@ -10,6 +10,7 @@ import os
 import time
 
 import pytest
+import socket
 from fastapi.testclient import TestClient
 
 zeroconf = pytest.importorskip("zeroconf")
@@ -143,7 +144,6 @@ def clean_bind_env(monkeypatch):
         ("localhost", None),
         ("0.0.0.0", "192.168.7.7"),
         ("192.168.1.20", "192.168.1.20"),
-        ("hub.local", "192.168.7.7"),
     ],
 )
 def test_announce_host_only_when_reachable_from_the_network(clean_bind_env, bind, expected):
@@ -165,6 +165,37 @@ def test_announce_host_only_when_reachable_from_the_network(clean_bind_env, bind
 def test_announced_address_is_one_the_listener_accepts(clean_bind_env, bind, detected, expected):
     clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", bind)
     clean_bind_env.setenv("ECOSYSTEM_ADVERTISE_HOST", detected)
+    assert announce_host() == expected
+
+
+@pytest.mark.parametrize(
+    ("resolved", "expected"),
+    [
+        (["127.0.1.1"], None),
+        (["::1", "127.0.0.1"], None),
+        (["192.168.1.20"], "192.168.1.20"),  # not the detected 192.168.7.7: nothing listens there
+        (["127.0.1.1", "192.168.1.20"], "192.168.1.20"),
+        (["fd00::20", "192.168.1.20"], "192.168.1.20"),
+        (["fe80::1"], None),  # link-local IPv6 needs an interface name that peers don't know
+        (["0.0.0.0"], "192.168.7.7"),
+        ([], None),  # the lookup fails, so the server can't listen either
+    ],
+)
+def test_host_name_announces_an_address_it_resolves_to(clean_bind_env, resolved, expected):
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host != "hub.example":
+            return real_getaddrinfo(host, *args, **kwargs)
+        if not resolved:
+            raise socket.gaierror("unknown name")
+        return [
+            (socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))
+            for ip in resolved
+        ]
+
+    clean_bind_env.setattr(socket, "getaddrinfo", getaddrinfo)
+    clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", "hub.example")
     assert announce_host() == expected
 
 
@@ -232,13 +263,25 @@ def test_hub_announces_only_when_bound_to_the_network(tmp_path, clean_bind_env, 
     clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", bind)
     clean_bind_env.setenv("ECOSYSTEM_DISABLE_MDNS", disabled)
     started = []
+    lookups_on_the_event_loop = []
 
     async def _record(self):
         started.append(self.host)
 
+    def _announce_host():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # a worker thread, where a slow name lookup stalls nothing
+            pass
+        else:
+            lookups_on_the_event_loop.append(bind)
+        return announce_host()
+
     clean_bind_env.setattr(EcosystemDiscovery, "start", _record)
+    clean_bind_env.setattr(discovery, "announce_host", _announce_host)  # imported when the hub starts
     from registry.app import app
 
     with TestClient(app):
         pass
     assert started == announced
+    assert not lookups_on_the_event_loop

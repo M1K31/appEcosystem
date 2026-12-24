@@ -65,6 +65,8 @@ When multiple hub candidates run on the same local network, role resolution foll
   - A sidecar started by an app: the host in its registry URL.
   - Running `uvicorn` by hand: set `ECOSYSTEM_REGISTRY_HOST` to match `--host`, or the hub is not announced.
 
+  If that address is a host name, the hub announces an address the name resolves to, and stays silent when the name resolves only to loopback or can't be resolved.
+
   A hub bound to `::` accepts IPv6 connections only, and the detected LAN address is IPv4, so it is announced only when `ECOSYSTEM_ADVERTISE_HOST` names an IPv6 address.
 
   `ECOSYSTEM_DISABLE_MDNS=1` turns announcements off entirely.

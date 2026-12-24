@@ -9,12 +9,25 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
-def _parse_ip(host: str):
-    """The address ``host`` spells out, or None when it is a host name."""
+def _resolve(host: str) -> list:
+    """IP addresses that ``host``, an address or a name, stands for; IPv4 first."""
     try:
-        return ipaddress.ip_address(host)
-    except ValueError:
-        return None
+        return [ipaddress.ip_address(host)]
+    except ValueError:  # a host name
+        pass
+    try:
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    return sorted((ipaddress.ip_address(entry[4][0]) for entry in found), key=lambda a: a.version)
+
+
+def _reachable(address) -> bool:
+    """Whether another device could connect to ``address``."""
+    if address.is_loopback or address.is_unspecified:
+        return False
+    # Link-local IPv6 needs an interface name that only this machine knows.
+    return not (address.version == 6 and address.is_link_local)
 
 
 def announce_host() -> Optional[str]:
@@ -23,26 +36,25 @@ def announce_host() -> Optional[str]:
     The app can't see which address its server listens on, so every launcher passes
     it in ECOSYSTEM_REGISTRY_HOST. Without that the hub stays silent: other settings,
     such as ECOSYSTEM_MODE, don't decide the address for every launcher.
+
+    A host name is looked up, because the server listens only on the addresses it
+    resolves to. The lookup can block, so don't call this on the event loop.
     """
     from ecosystem_client import topology
 
     bind = os.environ.get("ECOSYSTEM_REGISTRY_HOST", "").strip()
     if not bind:
         return None
-    address = _parse_ip(bind)
-    if topology.is_loopback(bind) or (address and address.is_loopback):
-        return None
-    if address and not address.is_unspecified:
-        return bind
-    # All interfaces, or a host name: announce this machine's LAN address.
-    lan_host = topology.detect_lan_ip()
-    lan_address = _parse_ip(lan_host)
-    if topology.is_loopback(lan_host) or (lan_address and lan_address.is_loopback):
-        return None
-    # A wildcard bind accepts one IP version only: "::" refuses IPv4 connections.
-    if address and lan_address and address.version != lan_address.version:
-        return None
-    return lan_host
+    for listening in _resolve(bind):
+        if listening.is_unspecified:
+            # A wildcard accepts one IP version only: "::" refuses IPv4 connections.
+            candidates = [a for a in _resolve(topology.detect_lan_ip()) if a.version == listening.version]
+        else:
+            candidates = [listening]
+        for address in candidates:
+            if _reachable(address):
+                return str(address)
+    return None
 
 
 def service_host(info) -> str:
