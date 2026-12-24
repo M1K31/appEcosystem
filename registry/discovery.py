@@ -9,6 +9,14 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
+def _parse_ip(host: str):
+    """The address ``host`` spells out, or None when it is a host name."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
 def announce_host() -> Optional[str]:
     """Address to announce over mDNS, or None when other devices can't reach the hub.
 
@@ -19,16 +27,27 @@ def announce_host() -> Optional[str]:
     from ecosystem_client import topology
 
     bind = os.environ.get("ECOSYSTEM_REGISTRY_HOST", "").strip()
-    if not bind or topology.is_loopback(bind):
+    if not bind:
         return None
-    try:
-        address = ipaddress.ip_address(bind)
-    except ValueError:  # a host name
-        address = None
-    if address is not None and not address.is_unspecified:
-        return None if address.is_loopback else bind
+    address = _parse_ip(bind)
+    if topology.is_loopback(bind) or (address and address.is_loopback):
+        return None
+    if address and not address.is_unspecified:
+        return bind
+    # All interfaces, or a host name: announce this machine's LAN address.
     lan_host = topology.detect_lan_ip()
-    return None if topology.is_loopback(lan_host) else lan_host
+    lan_address = _parse_ip(lan_host)
+    if topology.is_loopback(lan_host) or (lan_address and lan_address.is_loopback):
+        return None
+    return lan_host
+
+
+def service_host(info) -> str:
+    """Host of a discovered service, ready to use in a URL (IPv6 is in brackets)."""
+    addresses = info.parsed_addresses()  # IPv4 first
+    if not addresses:
+        return "unknown"
+    return f"[{addresses[0]}]" if ":" in addresses[0] else addresses[0]
 
 
 class EcosystemDiscovery:
@@ -135,7 +154,7 @@ class EcosystemDiscovery:
                         }
                         services_found.append({
                             "name": name.replace(f".{type_}", ""),
-                            "host": socket.inet_ntoa(info.addresses[0]) if info.addresses else "unknown",
+                            "host": service_host(info),
                             "port": info.port,
                             "pubkey_fp": props.get("pubkey_fp"),
                             "pairing": props.get("pairing") == "1",

@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 zeroconf = pytest.importorskip("zeroconf")
 zeroconf_asyncio = pytest.importorskip("zeroconf.asyncio")
 
+from registry import discovery  # noqa: E402
 from registry.discovery import EcosystemDiscovery, announce_host  # noqa: E402
 
 # Not the real type: a hub running on this machine would answer for it.
@@ -158,10 +159,40 @@ def test_lan_mode_alone_does_not_announce(clean_bind_env):
     assert announce_host() is None
 
 
-def test_announce_host_is_none_when_the_machine_has_no_lan_address(clean_bind_env):
+@pytest.mark.parametrize("detected", ["127.0.0.1", "127.0.0.5", "::1", "localhost"])
+def test_announce_host_is_none_when_the_machine_has_no_lan_address(clean_bind_env, detected):
     clean_bind_env.setenv("ECOSYSTEM_REGISTRY_HOST", "0.0.0.0")
-    clean_bind_env.setenv("ECOSYSTEM_ADVERTISE_HOST", "127.0.0.1")
+    clean_bind_env.setenv("ECOSYSTEM_ADVERTISE_HOST", detected)
     assert announce_host() is None
+
+
+@pytest.mark.parametrize(
+    ("addresses", "expected"),
+    [
+        (["192.168.1.20"], "http://192.168.1.20:8500"),
+        (["fd00::20"], "http://[fd00::20]:8500"),
+        (["fd00::20", "192.168.1.20"], "http://192.168.1.20:8500"),  # IPv4 first, as before
+    ],
+)
+@pytest.mark.asyncio
+async def test_discovered_hub_becomes_a_usable_peer_url(addresses, expected):
+    from ecosystem_client.config import EcosystemConfig
+    from ecosystem_client.discovery import DiscoveryManager, DiscoveryMode
+
+    info = zeroconf.ServiceInfo(
+        SERVICE_TYPE, f"hub.{SERVICE_TYPE}", parsed_addresses=addresses, port=8500
+    )
+    manager = DiscoveryManager(EcosystemConfig())
+    manager._mode = DiscoveryMode.PEER_TO_PEER
+    manager._mdns_peers = [{"name": "hub", "host": discovery.service_host(info), "port": info.port}]
+
+    peers = await manager.get_peers()
+    assert peers["hub"]["base_url"] == expected
+
+
+def test_service_without_an_address_has_an_unknown_host():
+    info = zeroconf.ServiceInfo(SERVICE_TYPE, f"hub.{SERVICE_TYPE}", port=8500)
+    assert discovery.service_host(info) == "unknown"
 
 
 @pytest.mark.parametrize(
