@@ -2,6 +2,7 @@
 
 from .tokens import (
     NonceStore,
+    SecretFileError,
     ensure_ecosystem_secret,
     generate_secure_token,
     get_ecosystem_secret,
@@ -19,6 +20,7 @@ from .middleware import require_ecosystem_auth
 
 __all__ = [
     "NonceStore",
+    "SecretFileError",
     "ensure_ecosystem_secret",
     "generate_secure_token",
     "get_ecosystem_secret",

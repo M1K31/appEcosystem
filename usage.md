@@ -40,7 +40,7 @@ single provisioning step covers every app on the host. Fail-closed: there is **n
 default; unset means requests are rejected.
 
 ```bash
-ecosystem secret generate          # create + persist (primary device)
+ecosystem secret generate          # create + persist (primary device); never replaces an existing file
 ecosystem secret show              # print it (to copy to another device)
 ecosystem secret import <value>    # set it on a joining device
 ecosystem secret path              # where it lives
