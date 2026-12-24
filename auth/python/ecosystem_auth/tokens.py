@@ -35,7 +35,7 @@ def secret_file_path() -> "pathlib.Path":
 
 
 class SecretFileError(RuntimeError):
-    """The shared secret file exists but holds no secret that can be used."""
+    """The shared secret file holds no secret that can be used, or can't be created."""
 
 
 def _decode_secret_file(data: bytes) -> str:
@@ -149,17 +149,16 @@ def _create_secret_file(value: str) -> bool:
             return True
         except FileExistsError:
             return False
-        except OSError:  # no hard links on this file system
-            pass
+        except OSError as e:  # e.g. no hard links on this file system
+            if os.path.lexists(p):
+                return False
+            raise SecretFileError(
+                f"Cannot safely create the shared secret file {p}: {e.strerror or e!r}. "
+                "Set ECOSYSTEM_SECRET_FILE to a path on a disk that supports hard links, "
+                "or set the secret with `ecosystem secret import <value>`."
+            ) from e
     finally:
         os.unlink(tmp)
-    try:
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return False
-    with os.fdopen(fd, "wb") as f:
-        f.write(content)
-    return True
 
 
 def ensure_ecosystem_secret() -> str:
@@ -169,7 +168,8 @@ def ensure_ecosystem_secret() -> str:
     file — use it from installers / the `ecosystem secret` CLI, never per-request.
 
     An existing file is never changed: every enrolled app and device depends on
-    the secret in it. Raises SecretFileError when that file can't be used.
+    the secret in it. Raises SecretFileError when that file can't be used, or
+    when a new one can't be created safely.
     """
     env = os.environ.get("ECOSYSTEM_HMAC_SECRET")
     if env and env != DEFAULT_DEV_SECRET:
@@ -179,15 +179,19 @@ def ensure_ecosystem_secret() -> str:
         "`ecosystem secret import <value>`, or move the file away to have a new "
         "secret generated (apps and devices using the old one must then be set up again)."
     )
-    try:
-        existing = _load_secret_file()
-        if existing is None:
-            generated = secrets.token_hex(32)
-            if _create_secret_file(generated):
-                return generated
-            existing = _load_secret_file()  # another app has just created it
-    except SecretFileError as e:
-        raise SecretFileError(f"{e} {fix}") from e
+
+    def load() -> Optional[str]:
+        try:
+            return _load_secret_file()
+        except SecretFileError as e:
+            raise SecretFileError(f"{e} {fix}") from e
+
+    existing = load()
+    if existing is None:
+        generated = secrets.token_hex(32)
+        if _create_secret_file(generated):
+            return generated
+        existing = load()  # another app has just created it
     if not existing or existing == DEFAULT_DEV_SECRET:
         raise SecretFileError(
             f"The shared secret file {secret_file_path()} holds the refused development default. {fix}"

@@ -131,13 +131,18 @@ def test_file_created_by_another_app_meanwhile_wins(secret_file, monkeypatch, ha
     assert secret_file.read_bytes() == LINE.encode()
 
 
-def test_ensure_creates_the_file_without_hard_links(secret_file, monkeypatch):
+def test_no_file_is_left_when_it_cannot_appear_complete(secret_file, monkeypatch):
+    # Creating it empty and filling it in could leave an empty file, which would
+    # then be kept as the user's own.
     def no_hard_links(*args, **kwargs):
         raise OSError("not supported")
 
     monkeypatch.setattr(os, "link", no_hard_links)
-    created = tokens.ensure_ecosystem_secret()
-    assert tokens.get_ecosystem_secret() == created
+    with pytest.raises(tokens.SecretFileError) as error:
+        tokens.ensure_ecosystem_secret()
+    assert str(secret_file) in str(error.value)
+    assert "ECOSYSTEM_SECRET_FILE" in str(error.value)
+    assert list(secret_file.parent.iterdir()) == []
 
 
 def test_apps_starting_together_share_one_secret(secret_file):
