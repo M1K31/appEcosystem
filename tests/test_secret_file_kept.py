@@ -61,26 +61,32 @@ def test_ensure_uses_an_existing_secret(secret_file, data):
     assert secret_file.read_bytes() == data
 
 
-def test_secret_saved_in_the_old_windows_encoding_still_loads(secret_file, monkeypatch):
-    # write_secret used the locale's encoding before 0.4.2.
+@pytest.fixture
+def windows_encoding(monkeypatch):
     monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
-    data = "ECOSYSTEM_HMAC_SECRET=caf\xe9-secret\n".encode("cp1252")
+
+
+# The second one's bytes are also valid UTF-8, for a different secret.
+@pytest.mark.parametrize("secret", ["caf\xe9-secret", "caf\xc3\xa9-secret"])
+def test_existing_secret_keeps_its_value_in_the_system_encoding(secret_file, windows_encoding, secret):
+    data = f"ECOSYSTEM_HMAC_SECRET={secret}\n".encode("cp1252")
     _save(secret_file, data)
-    assert tokens.ensure_ecosystem_secret() == "caf\xe9-secret"
-    assert tokens.get_ecosystem_secret() == "caf\xe9-secret"
+    assert tokens.ensure_ecosystem_secret() == secret
+    assert tokens.get_ecosystem_secret() == secret
     assert secret_file.read_bytes() == data
 
 
-def test_written_secret_does_not_depend_on_the_locale(secret_file, monkeypatch):
-    real_write_text = Path.write_text
+@pytest.mark.parametrize("secret", ["caf\xe9-secret", "caf\xc3\xa9-secret"])
+def test_written_secret_reads_back_the_same(secret_file, windows_encoding, secret):
+    tokens.write_secret(secret)
+    assert tokens.get_ecosystem_secret() == secret
 
-    def windows_write_text(self, data, encoding=None, **kwargs):
-        return real_write_text(self, data, encoding=encoding or "cp1252", **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", windows_write_text)
-    tokens.write_secret("caf\xe9-secret")
-    assert secret_file.read_bytes().decode("utf-8").strip() == "ECOSYSTEM_HMAC_SECRET=caf\xe9-secret"
-    assert tokens.get_ecosystem_secret() == "caf\xe9-secret"
+def test_secret_that_cannot_be_saved_leaves_the_old_one(secret_file, windows_encoding):
+    _save(secret_file, LINE.encode())
+    with pytest.raises(ValueError):
+        tokens.write_secret("\u65e5\u672c")
+    assert secret_file.read_bytes() == LINE.encode()
 
 
 @pytest.mark.parametrize("data", UNUSABLE.values(), ids=UNUSABLE)
