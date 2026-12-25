@@ -494,7 +494,11 @@ def cmd_secret(action: str, value: str | None = None) -> int:
         return 0
 
     if action == "generate":
-        secret = ensure_ecosystem_secret()
+        try:
+            secret = ensure_ecosystem_secret()
+        except (RuntimeError, OSError) as e:
+            print(str(e))
+            return 1
         print(f"Shared secret ready at {secret_file_path()}")
         print("\nTo join another device to this ecosystem, run there:")
         print(f"  ecosystem secret import {secret}")
