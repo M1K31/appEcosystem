@@ -9,6 +9,7 @@ import codecs
 import hashlib
 import hmac
 import json
+import locale
 import os
 import secrets
 import tempfile
@@ -40,7 +41,13 @@ class SecretFileError(RuntimeError):
 
 def _decode_secret_file(data: bytes) -> str:
     """Text of a secret file; Windows tools may save it as UTF-16 or with a BOM."""
-    encoding = "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        try:
+            return data.decode("utf-8-sig")
+        except UnicodeDecodeError:  # written before 0.4.2, which used the locale's encoding
+            encoding = locale.getpreferredencoding(False)
     # Undecodable bytes only matter in the secret itself, which is checked for them.
     return data.decode(encoding, errors="replace")
 
@@ -121,7 +128,7 @@ def write_secret(value: str) -> "pathlib.Path":
         raise ValueError("Refusing to write an empty secret")
     p = secret_file_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(f"ECOSYSTEM_HMAC_SECRET={value}\n")
+    p.write_text(f"ECOSYSTEM_HMAC_SECRET={value}\n", encoding="utf-8")
     try:
         p.chmod(0o600)
     except Exception:
