@@ -3,6 +3,7 @@
 Losing that secret locks out every enrolled app and device. Every test here uses
 a temporary file, never the real ~/.config/ecosystem.
 """
+import locale
 import os
 import stat
 import sys
@@ -43,6 +44,7 @@ def secret_file(tmp_path, monkeypatch):
     path = tmp_path / "config" / "secret.env"
     monkeypatch.setenv("ECOSYSTEM_SECRET_FILE", str(path))
     monkeypatch.delenv("ECOSYSTEM_HMAC_SECRET", raising=False)
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "utf-8")
     return path
 
 
@@ -57,6 +59,28 @@ def test_ensure_uses_an_existing_secret(secret_file, data):
     assert tokens.ensure_ecosystem_secret() == SECRET
     assert tokens.get_ecosystem_secret() == SECRET
     assert secret_file.read_bytes() == data
+
+
+def test_secret_saved_in_the_old_windows_encoding_still_loads(secret_file, monkeypatch):
+    # write_secret used the locale's encoding before 0.4.2.
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
+    data = "ECOSYSTEM_HMAC_SECRET=caf\xe9-secret\n".encode("cp1252")
+    _save(secret_file, data)
+    assert tokens.ensure_ecosystem_secret() == "caf\xe9-secret"
+    assert tokens.get_ecosystem_secret() == "caf\xe9-secret"
+    assert secret_file.read_bytes() == data
+
+
+def test_written_secret_does_not_depend_on_the_locale(secret_file, monkeypatch):
+    real_write_text = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, **kwargs):
+        return real_write_text(self, data, encoding=encoding or "cp1252", **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+    tokens.write_secret("caf\xe9-secret")
+    assert secret_file.read_bytes().decode("utf-8").strip() == "ECOSYSTEM_HMAC_SECRET=caf\xe9-secret"
+    assert tokens.get_ecosystem_secret() == "caf\xe9-secret"
 
 
 @pytest.mark.parametrize("data", UNUSABLE.values(), ids=UNUSABLE)
@@ -84,7 +108,10 @@ def test_ensure_leaves_an_unreadable_file_alone_and_names_it(secret_file, mode):
 
 def test_ensure_leaves_a_dangling_link_alone(secret_file, tmp_path):
     secret_file.parent.mkdir()
-    secret_file.symlink_to(tmp_path / "unmounted" / "secret.env")
+    try:
+        secret_file.symlink_to(tmp_path / "unmounted" / "secret.env")
+    except OSError as e:  # Windows needs a privilege for this
+        pytest.skip(f"cannot create links here: {e}")
     with pytest.raises(RuntimeError) as error:
         tokens.ensure_ecosystem_secret()
     assert str(secret_file) in str(error.value)
