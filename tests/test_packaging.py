@@ -87,6 +87,19 @@ def test_umbrella_requires_a_hub_with_known_device_ids():
     assert tuple(int(p) for p in floor.split(".")) >= (0, 3, 1), floor
 
 
+@pytest.mark.parametrize("path", [
+    REPO / "pyproject.toml",
+    REPO / "packages/ecosystem-hub/pyproject.toml",
+], ids=["appecosystem", "appecosystem-hub"])
+def test_hub_upgrades_bring_the_auth_that_keeps_existing_secrets(path):
+    """Auth before 0.4.2 can replace an existing shared secret file, which locks
+    out every enrolled app. pip leaves an installed 0.4.1 alone unless the floor
+    excludes it."""
+    deps = _project(path)["dependencies"]
+    floor = next(d for d in deps if d.startswith("appecosystem-auth")).split(">=", 1)[1]
+    assert tuple(int(p) for p in floor.split(".")) >= (0, 4, 2), floor
+
+
 @pytest.mark.parametrize("package_dir,init", [
     ("packages/ecosystem-client", "ecosystem_client/__init__.py"),
     ("packages/ecosystem-ai", "packages/ecosystem-ai/ecosystem_ai/__init__.py"),
