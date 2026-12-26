@@ -1257,6 +1257,8 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
     confirmDialog.addEventListener("click", (e) => { if (!confirmBusy && e.target === confirmDialog) confirmFinish(false); });
     confirmDialog.addEventListener("close", () => {
       if (confirmInitiatedCloses > 0) { confirmInitiatedCloses -= 1; return; }
+      // Open again already: this event belongs to an earlier, settled request.
+      if (confirmDialog.open) return;
       if (!confirmResolver) return;
       if (confirmBusy) { confirmDismissedWhileBusy = true; return; }
       const resolve = confirmResolver;
@@ -1279,7 +1281,6 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         confirmFinish(true);
       }).catch((err) => {
         if (myId !== confirmActiveId || !confirmBusy) return;
-        if (confirmDismissedWhileBusy) { confirmFinish(false); return; }
         if (err && err.dismiss) {
           // afterDismiss owns focus (e.g. moves it to the TOTP field), so the
           // generic opener-restore must not run and steal it back.
@@ -1289,6 +1290,7 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           if (after) { try { after(); } catch (_e) {} }
           return;
         }
+        if (confirmDismissedWhileBusy) { confirmFinish(false); return; }
         confirmSetBusy(false);
         confirmErrorEl.textContent = (err && err.message) || "Something went wrong. Please try again.";
         confirmErrorEl.hidden = false;
