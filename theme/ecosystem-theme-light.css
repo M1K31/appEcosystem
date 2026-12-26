@@ -12,15 +12,17 @@
 
   --text-primary: hsl(220, 20%, 12%);
   --text-secondary: hsl(220, 15%, 35%);
-  --text-tertiary: hsl(220, 10%, 55%);
+  --text-tertiary: hsl(220, 10%, 45%);  /* >=4.5:1 as text on light bg (4.60:1) — kept in sync with [data-theme="light"] */
 
   --border-panel: hsla(220, 20%, 12%, 0.08);
   --border-input: hsla(220, 20%, 12%, 0.12);
 
-  --color-accent: hsl(210, 100%, 50%);     /* iOS Classic Blue */
-  --color-success: hsl(120, 60%, 42%);     /* Classic Green */
-  --color-error: hsl(0, 80%, 52%);         /* Classic Red */
-  --color-warning: hsl(35, 100%, 48%);     /* Classic Orange */
+  /* Kept in sync with [data-theme="light"] in ecosystem-theme.css: these
+     darker values give text/link >=4.5:1 (WCAG AA) on the light surfaces. */
+  --color-accent: hsl(210, 100%, 42%);     /* iOS Classic Blue — ~#0066D6 (4.68:1 link text) */
+  --color-success: hsl(120, 65%, 28%);     /* Classic Green — darkened for >=4.5:1 (5.25:1) */
+  --color-error: hsl(0, 80%, 45%);         /* Classic Red — (5.06:1) */
+  --color-warning: hsl(35, 100%, 30%);     /* Classic Orange — darkened for >=4.5:1 (5.04:1) */
 
   --shadow-md: 0 4px 12px hsla(220, 20%, 12%, 0.04);
   --shadow-lg: 0 16px 32px hsla(220, 20%, 12%, 0.08);
