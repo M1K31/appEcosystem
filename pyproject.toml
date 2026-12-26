@@ -49,7 +49,7 @@ dependencies = [
     "appecosystem-policy>=0.4.0",
     "appecosystem-hub>=0.3.1",  # 0.3.1: policy_target(known_device_ids=...), passed by registry/commands.py
     "appecosystem-voice>=0.1.0",
-    "appecosystem-ai>=0.3.0",
+    "appecosystem-ai>=0.3.1",  # 0.3.1: a selected model applies to every text task
     "appecosystem-compute>=0.1.0",
 ]
 
