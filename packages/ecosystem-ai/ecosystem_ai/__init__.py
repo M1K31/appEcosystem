@@ -53,7 +53,7 @@ from .providers import (
     ProviderError,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "QUANTIZATION_LADDER",

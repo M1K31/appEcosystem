@@ -197,6 +197,30 @@ class TestRouter:
         p.selected_model = "mistral:7b"
         assert r.resolve_model("chat") == "mistral:7b"
 
+    def test_selected_model_applies_to_every_text_task(self):
+        # The model a user picks in any app is used for security analysis too,
+        # not only chat; "security" is stored as task_models["security_analyst"].
+        p = default_profile()
+        p.selected_model = "qwen3.5:latest"
+        r = ProviderRouter(p, {}, tier=CapabilityTier.T2_CAPABLE)
+        assert r.resolve_model("security") == "qwen3.5:latest"
+        assert r.resolve_model("security_analyst") == "qwen3.5:latest"
+        assert r.resolve_model("summarize") == "qwen3.5:latest"
+
+    def test_a_task_model_still_wins_over_the_selected_model(self):
+        p = default_profile()
+        p.selected_model = "qwen3.5:latest"
+        p.task_models["security_analyst"] = "mistral:latest"
+        r = ProviderRouter(p, {}, tier=CapabilityTier.T2_CAPABLE)
+        assert r.resolve_model("security") == "mistral:latest"
+
+    def test_specialised_tasks_keep_their_own_models(self):
+        p = default_profile()
+        p.selected_model = "qwen3.5:latest"
+        r = ProviderRouter(p, {}, tier=CapabilityTier.T2_CAPABLE)
+        assert r.resolve_model("embed") == "nomic-embed-text"
+        assert r.resolve_model("vision") != "qwen3.5:latest"
+
     def test_local_first(self):
         p = default_profile()
         providers = {"ollama": FakeProvider("ollama")}
