@@ -1232,6 +1232,11 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
       // has run, so ours is the focus that sticks.
       if (opener && opener.isConnected) return;
       requestAnimationFrame(() => requestAnimationFrame(() => {
+        // The operator may have moved on by then: never take focus away from a
+        // control they chose, or from the dialog if it is open again.
+        const active = document.activeElement;
+        const lost = !active || active === document.body || confirmDialog.contains(active);
+        if (confirmDialog.open || !lost) return;
         try { restore(); } catch (_e) {}
       }));
     }

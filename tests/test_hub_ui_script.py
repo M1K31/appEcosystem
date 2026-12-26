@@ -162,6 +162,8 @@ def test_confirm_dialog_restores_focus_when_the_opener_is_detached(ui_script):
     assert "opener.isConnected" in ui_script
     assert "requestAnimationFrame" in ui_script
     assert "confirmOpener = (document.activeElement" in ui_script
+    # Focus the operator has since moved elsewhere is left alone.
+    assert "if (confirmDialog.open || !lost) return;" in ui_script
     assert "restoreFocus:" in ui_script
     # The restore target is the current row's control FOR THIS VERB (a Deny opener
     # must not land on Approve), or the TOTP field as a fallback.
