@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "appecosystem-hub"
-version = "0.3.0"
+version = "0.3.1"
 description = "Embedded/sidecar Hub runtime, single-host lock, capability registry, and durable offline outbox for appEcosystem"
 readme = "README.md"
 license = "MIT"
@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "httpx>=0.24.0",
-    "appecosystem-auth>=0.4.0",
+    "appecosystem-auth>=0.4.2",  # 0.4.2: never replaces an existing shared secret file
     # 0.4.0 is the first client release with ecosystem_client.contracts and .ulid.
     "appecosystem-client>=0.4.0",
     # A command receiver never runs a handler without a policy decision.

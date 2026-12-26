@@ -78,17 +78,43 @@ def test_client_declares_its_auth_dependency():
     )
 
 
-def test_declared_version_matches_the_runtime_version():
+def test_umbrella_requires_a_hub_with_known_device_ids():
+    """registry/commands.py passes known_device_ids to policy_target, which hub
+    0.3.0 on PyPI rejects with a TypeError. The floor must exclude it, or pip can
+    leave an already-installed 0.3.0 in place under a newer registry."""
+    deps = _project(DISTRIBUTIONS["appecosystem"])["dependencies"]
+    floor = next(d for d in deps if d.startswith("appecosystem-hub")).split(">=", 1)[1]
+    assert tuple(int(p) for p in floor.split(".")) >= (0, 3, 1), floor
+
+
+@pytest.mark.parametrize("path", [
+    REPO / "pyproject.toml",
+    REPO / "packages/ecosystem-hub/pyproject.toml",
+], ids=["appecosystem", "appecosystem-hub"])
+def test_hub_upgrades_bring_the_auth_that_keeps_existing_secrets(path):
+    """Auth before 0.4.2 can replace an existing shared secret file, which locks
+    out every enrolled app. pip leaves an installed 0.4.1 alone unless the floor
+    excludes it."""
+    deps = _project(path)["dependencies"]
+    floor = next(d for d in deps if d.startswith("appecosystem-auth")).split(">=", 1)[1]
+    assert tuple(int(p) for p in floor.split(".")) >= (0, 4, 2), floor
+
+
+@pytest.mark.parametrize("package_dir,init", [
+    ("packages/ecosystem-client", "ecosystem_client/__init__.py"),
+    ("packages/ecosystem-ai", "packages/ecosystem-ai/ecosystem_ai/__init__.py"),
+    ("packages/ecosystem-hub", "packages/ecosystem-hub/ecosystem_hub/__init__.py"),
+])
+def test_declared_version_matches_the_runtime_version(package_dir, init):
     """ecosystem_client.__version__ drifted from its pyproject once already
     (0.1.0 vs 0.3.1), so anything reporting the runtime version named a release
     that never shipped."""
-    declared = _project(DISTRIBUTIONS["appecosystem-client"])["version"]
-    init = (REPO / "ecosystem_client/__init__.py").read_text()
-    for line in init.splitlines():
+    declared = _project(REPO / package_dir / "pyproject.toml")["version"]
+    for line in (REPO / init).read_text().splitlines():
         if line.startswith("__version__"):
             runtime = line.split("=", 1)[1].strip().strip('"').strip("'")
             assert runtime == declared, (
                 f"pyproject says {declared}, __init__ says {runtime}"
             )
             return
-    pytest.fail("no __version__ found in ecosystem_client/__init__.py")
+    pytest.fail(f"no __version__ found in {init}")
