@@ -152,7 +152,7 @@ async def lifespan(app: FastAPI):
     data_dir = os.path.dirname(persistence_path) or "data"
 
     # ECO-02 & ECO-03: Validate config & pairing identity BEFORE starting background tasks
-    from .discovery import EcosystemDiscovery
+    from .discovery import EcosystemDiscovery, announce_host
     from .pairing import NodePairingManager
     from .storage_compactor import EdgeStorageCompactor, StorageCompactionScheduler
 
@@ -287,14 +287,24 @@ async def lifespan(app: FastAPI):
     if closed:
         logger.info("%d command(s) closed because their approval had been denied or had expired", closed)
 
-    # ECO-02: Advertise hub fingerprint & pairing readiness over mDNS (opt-out via ECOSYSTEM_DISABLE_MDNS=1)
+    # ECO-02: Advertise hub fingerprint & pairing readiness over mDNS (opt-out via ECOSYSTEM_DISABLE_MDNS=1).
+    # A hub that listens only on this machine is not announced: nobody else could reach it.
+    mdns_disabled = os.environ.get("ECOSYSTEM_DISABLE_MDNS", "").strip().lower() in ("1", "true", "yes")
+    mdns_host = None if mdns_disabled else await asyncio.to_thread(announce_host)  # may look up a name
     discovery = EcosystemDiscovery(
         registry_port=registry_port,
+        host=mdns_host,
         hub_fingerprint=pairing_manager.hub_fingerprint,
         pairing_enabled=True,
     )
-    if os.environ.get("ECOSYSTEM_DISABLE_MDNS", "").strip().lower() not in ("1", "true", "yes"):
-        await discovery.start()
+    if not mdns_disabled:
+        if mdns_host:
+            await discovery.start()
+        else:
+            logger.info(
+                "mDNS: not announced, ECOSYSTEM_REGISTRY_HOST does not name an address "
+                "that other devices can reach"
+            )
 
     # ECO-03: Start periodic SQLite WAL compaction & offline event log archival
     await compaction_scheduler.start()

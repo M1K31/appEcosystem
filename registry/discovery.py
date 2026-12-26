@@ -1,10 +1,68 @@
 """Zeroconf mDNS service announcement and discovery with static config fallback."""
 
+import ipaddress
 import logging
+import os
 import socket
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve(host: str) -> list:
+    """IP addresses that ``host``, an address or a name, stands for; IPv4 first."""
+    try:
+        return [ipaddress.ip_address(host)]
+    except ValueError:  # a host name
+        pass
+    try:
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    return sorted((ipaddress.ip_address(entry[4][0]) for entry in found), key=lambda a: a.version)
+
+
+def _reachable(address) -> bool:
+    """Whether another device could connect to ``address``."""
+    if address.is_loopback or address.is_unspecified:
+        return False
+    # Link-local IPv6 needs an interface name that only this machine knows.
+    return not (address.version == 6 and address.is_link_local)
+
+
+def announce_host() -> Optional[str]:
+    """Address to announce over mDNS, or None when other devices can't reach the hub.
+
+    The app can't see which address its server listens on, so every launcher passes
+    it in ECOSYSTEM_REGISTRY_HOST. Without that the hub stays silent: other settings,
+    such as ECOSYSTEM_MODE, don't decide the address for every launcher.
+
+    A host name is looked up, because the server listens only on the addresses it
+    resolves to. The lookup can block, so don't call this on the event loop.
+    """
+    from ecosystem_client import topology
+
+    bind = os.environ.get("ECOSYSTEM_REGISTRY_HOST", "").strip()
+    if not bind:
+        return None
+    for listening in _resolve(bind):
+        if listening.is_unspecified:
+            # A wildcard accepts one IP version only: "::" refuses IPv4 connections.
+            candidates = [a for a in _resolve(topology.detect_lan_ip()) if a.version == listening.version]
+        else:
+            candidates = [listening]
+        for address in candidates:
+            if _reachable(address):
+                return str(address)
+    return None
+
+
+def service_host(info) -> str:
+    """Host of a discovered service, ready to use in a URL (IPv6 is in brackets)."""
+    addresses = info.parsed_addresses()  # IPv4 first
+    if not addresses:
+        return "unknown"
+    return f"[{addresses[0]}]" if ":" in addresses[0] else addresses[0]
 
 
 class EcosystemDiscovery:
@@ -30,7 +88,6 @@ class EcosystemDiscovery:
         self.hub_fingerprint = hub_fingerprint
         self.pairing_enabled = pairing_enabled
         self._zeroconf = None
-        self._service_info = None
 
     def build_txt_properties(self) -> dict[bytes, bytes]:
         """Build mDNS TXT properties advertising registry role and ECDSA public key fingerprint."""
@@ -44,42 +101,54 @@ class EcosystemDiscovery:
         return props
 
     async def start(self) -> None:
-        """Start mDNS announcement."""
-        try:
-            from zeroconf import ServiceInfo, Zeroconf
+        """Start mDNS announcement.
 
-            self._zeroconf = Zeroconf()
-            self._service_info = ServiceInfo(
+        Uses Zeroconf's async API: its blocking methods wait on the running event
+        loop, so calling them from here stalls the hub for about 10 s and then
+        reports a failure.
+        """
+        try:
+            from zeroconf import ServiceInfo
+            from zeroconf.asyncio import AsyncZeroconf
+
+            self._zeroconf = AsyncZeroconf()
+            service_info = ServiceInfo(
                 self.SERVICE_TYPE,
                 f"ecosystem-registry.{self.SERVICE_TYPE}",
-                addresses=[socket.inet_aton(self.host)],
+                parsed_addresses=[self.host],
                 port=self.registry_port,
                 properties=self.build_txt_properties(),
             )
-            self._zeroconf.register_service(self._service_info)
+            # The first await registers the service, the second waits for the
+            # announcement to be sent.
+            await (await self._zeroconf.async_register_service(service_info))
             logger.info(
                 f"mDNS: Announced ecosystem registry at {self.host}:{self.registry_port}"
             )
         except ImportError:
             logger.warning("zeroconf not installed - mDNS disabled, using static config fallback")
         except Exception as e:
-            logger.warning(f"mDNS announcement failed: {e} - using static config fallback")
+            # repr, not str: several Zeroconf errors have no message.
+            logger.warning(f"mDNS announcement failed: {e!r} - using static config fallback")
 
     async def stop(self) -> None:
-        """Stop mDNS announcement."""
-        if self._zeroconf and self._service_info:
-            try:
-                self._zeroconf.unregister_service(self._service_info)
-                self._zeroconf.close()
-                logger.info("mDNS: Unregistered ecosystem registry")
-            except Exception as e:
-                logger.warning(f"mDNS cleanup error: {e}")
+        """Withdraw the announcement, if any, and close Zeroconf."""
+        zc, self._zeroconf = self._zeroconf, None
+        if zc is None:
+            return
+        try:
+            await zc.async_close()  # also unregisters the service
+            logger.info("mDNS: Unregistered ecosystem registry")
+        except Exception as e:
+            logger.warning(f"mDNS cleanup error: {e!r}")
 
     def discover_services(self) -> list[dict]:
         """
         Discover ecosystem services via mDNS browse.
 
         Returns a list of dicts with name, host, port for each discovered service.
+
+        Blocks for about 2 s: from async code, call it with ``asyncio.to_thread``.
         """
         discovered = []
         try:
@@ -100,7 +169,7 @@ class EcosystemDiscovery:
                         }
                         services_found.append({
                             "name": name.replace(f".{type_}", ""),
-                            "host": socket.inet_ntoa(info.addresses[0]) if info.addresses else "unknown",
+                            "host": service_host(info),
                             "port": info.port,
                             "pubkey_fp": props.get("pubkey_fp"),
                             "pairing": props.get("pairing") == "1",

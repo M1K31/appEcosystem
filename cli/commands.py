@@ -201,6 +201,8 @@ def cmd_start() -> int:
             "--port", str(port),
         ],
         cwd=str(ECOSYSTEM_DIR),
+        # The hub can't see --host; it announces itself over mDNS only for this address.
+        env={**os.environ, "ECOSYSTEM_REGISTRY_HOST": host},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -445,6 +447,11 @@ def cmd_install() -> int:
     </array>
     <key>WorkingDirectory</key>
     <string>{ecosystem_dir}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>ECOSYSTEM_REGISTRY_HOST</key>
+        <string>{host}</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
