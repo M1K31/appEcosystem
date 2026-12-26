@@ -5,11 +5,14 @@ Extracted from OpenEye's ecosystem_security.py for cross-project reuse.
 All projects in the ecosystem use the same HMAC secret for inter-service auth.
 """
 
+import codecs
 import hashlib
 import hmac
 import json
+import locale
 import os
 import secrets
+import tempfile
 import time
 from typing import Optional
 
@@ -32,24 +35,64 @@ def secret_file_path() -> "pathlib.Path":
     )
 
 
-def _read_secret_file() -> Optional[str]:
-    """Read ECOSYSTEM_HMAC_SECRET from the shared secret file, if present."""
+class SecretFileError(RuntimeError):
+    """The shared secret file holds no secret that can be used, or can't be created."""
+
+
+def _decode_secret_file(data: bytes) -> str:
+    """Text of a secret file; Windows tools may save it as UTF-16 or with a BOM.
+
+    Without a BOM the bytes don't tell which encoding was used, so the system's
+    is assumed, as write_secret does. Guessing could change an existing secret.
+    """
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    elif data.startswith(codecs.BOM_UTF8):
+        encoding = "utf-8-sig"
+    else:
+        encoding = locale.getpreferredencoding(False)
+    # Undecodable bytes only matter in the secret itself, which is checked for them.
+    return data.decode(encoding, errors="replace")
+
+
+def _load_secret_file() -> Optional[str]:
+    """The secret in the shared file, or None only when there is no file.
+
+    Raises SecretFileError when a file exists but can't be read or holds no
+    secret, so that callers never mistake it for a missing one and replace it.
+    """
     p = secret_file_path()
     try:
-        if not p.exists():
-            return None
-        for raw in p.read_text().splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[len("export "):]
-            if line.startswith("ECOSYSTEM_HMAC_SECRET="):
-                val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                return val or None
-    except Exception:
+        data = p.read_bytes()
+    except FileNotFoundError:
+        if p.is_symlink():
+            raise SecretFileError(f"The shared secret file {p} is a link to a file that does not exist.")
         return None
-    return None
+    except OSError as e:
+        raise SecretFileError(f"Cannot read the shared secret file {p}: {e.strerror or e!r}.") from e
+    for raw in _decode_secret_file(data).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):]
+        if line.startswith("ECOSYSTEM_HMAC_SECRET="):
+            val = line.split("=", 1)[1].strip().strip('"').strip("'")
+            if val and "\ufffd" not in val:
+                return val
+            break
+    raise SecretFileError(f"The shared secret file {p} has no usable ECOSYSTEM_HMAC_SECRET line.")
+
+
+def _read_secret_file() -> Optional[str]:
+    """Read ECOSYSTEM_HMAC_SECRET from the shared secret file, if usable.
+
+    None does not mean that there is no file: use _load_secret_file before writing.
+    """
+    try:
+        return _load_secret_file()
+    except SecretFileError:
+        return None
 
 
 def _validate_secret(secret: str) -> str:
@@ -86,9 +129,11 @@ def write_secret(value: str) -> "pathlib.Path":
     value = _validate_secret(value.strip())
     if not value:
         raise ValueError("Refusing to write an empty secret")
+    # Encode first: opening the file empties it, and the old secret would be lost.
+    content = f"ECOSYSTEM_HMAC_SECRET={value}\n".encode(locale.getpreferredencoding(False))
     p = secret_file_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(f"ECOSYSTEM_HMAC_SECRET={value}\n")
+    p.write_bytes(content)
     try:
         p.chmod(0o600)
     except Exception:
@@ -96,20 +141,74 @@ def write_secret(value: str) -> "pathlib.Path":
     return p
 
 
+def _create_secret_file(value: str) -> bool:
+    """Create the shared file, readable by this user only. False if it exists.
+
+    It appears complete or not at all, so apps that start together can't replace
+    each other's secret or read a half-written one.
+    """
+    p = secret_file_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    content = f"ECOSYSTEM_HMAC_SECRET={value}\n".encode()
+    fd, tmp = tempfile.mkstemp(prefix=".secret-", dir=p.parent)  # mode 600
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, p)
+            return True
+        except FileExistsError:
+            return False
+        except OSError as e:  # e.g. no hard links on this file system
+            if os.path.lexists(p):
+                return False
+            raise SecretFileError(
+                f"Cannot safely create the shared secret file {p}: {e.strerror or e!r}. "
+                "Set ECOSYSTEM_SECRET_FILE to a path on a disk that supports hard links, "
+                "or set the secret with `ecosystem secret import <value>`."
+            ) from e
+    finally:
+        os.unlink(tmp)
+
+
 def ensure_ecosystem_secret() -> str:
     """Return the existing shared secret, or generate+persist one (install-time).
 
     Unlike get_ecosystem_secret (read-only, runtime), this MAY create the secret
     file — use it from installers / the `ecosystem secret` CLI, never per-request.
+
+    An existing file is never changed: every enrolled app and device depends on
+    the secret in it. Raises SecretFileError when that file can't be used, or
+    when a new one can't be created safely.
     """
-    existing = (
-        os.environ.get("ECOSYSTEM_HMAC_SECRET") or _read_secret_file()
+    env = os.environ.get("ECOSYSTEM_HMAC_SECRET")
+    if env and env != DEFAULT_DEV_SECRET:
+        return env
+    fix = (
+        "It was left unchanged. Restore it, set the secret with "
+        "`ecosystem secret import <value>`, or move the file away to have a new "
+        "secret generated (apps and devices using the old one must then be set up again)."
     )
-    if existing and existing != DEFAULT_DEV_SECRET:
-        return existing
-    generated = secrets.token_hex(32)
-    write_secret(generated)
-    return generated
+
+    def load() -> Optional[str]:
+        try:
+            return _load_secret_file()
+        except SecretFileError as e:
+            raise SecretFileError(f"{e} {fix}") from e
+
+    existing = load()
+    if existing is None:
+        generated = secrets.token_hex(32)
+        if _create_secret_file(generated):
+            return generated
+        existing = load()  # another app has just created it
+    if not existing or existing == DEFAULT_DEV_SECRET:
+        raise SecretFileError(
+            f"The shared secret file {secret_file_path()} holds the refused development default. {fix}"
+        )
+    return existing
 
 
 def generate_secure_token(length: int = 32) -> str:

@@ -80,7 +80,8 @@ mkdir -p "$PREFIX/theme" "$PREFIX/packages/ecosystem-ui-controls/dist"
 [ -d "$REPO/packages/ecosystem-ui-controls/dist" ] && cp -r "$REPO/packages/ecosystem-ui-controls/dist/"* "$PREFIX/packages/ecosystem-ui-controls/dist/" 2>/dev/null || true
 HOME="$RUN_HOME" "$VENV/bin/python" \
     -c "from ecosystem_auth.tokens import ensure_ecosystem_secret; ensure_ecosystem_secret()" \
-    && echo "==> Shared secret ready ($RUN_HOME/.config/ecosystem/secret.env)"
+    || { echo "ERROR: no usable shared secret, see the message above. Installation stopped." >&2; exit 1; }
+echo "==> Shared secret ready ($RUN_HOME/.config/ecosystem/secret.env)"
 
 # Anything root just created inside the user's home is root-owned; hand it back
 # or the service (running as $RUN_USER) hits permission errors on first write.

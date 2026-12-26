@@ -39,6 +39,7 @@ $VenvPip = Join-Path $VenvDir "Scripts\pip.exe"
 $SecretDir = Join-Path $env:USERPROFILE ".config\ecosystem"
 New-Item -ItemType Directory -Force -Path $SecretDir | Out-Null
 & $VenvPy -c "from ecosystem_auth.tokens import ensure_ecosystem_secret; ensure_ecosystem_secret()"
+if ($LASTEXITCODE -ne 0) { throw "No usable shared secret, see the message above. Installation stopped." }
 $SecretFile = Join-Path $SecretDir "secret.env"
 if (Test-Path $SecretFile) {
     icacls $SecretFile /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null

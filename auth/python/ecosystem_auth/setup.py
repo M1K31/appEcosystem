@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Optional
 
 from .tokens import (
     DEFAULT_DEV_SECRET,
+    SecretFileError,
     generate_secure_token,
     secret_file_path,
     write_secret,
+    _load_secret_file,
     _read_secret_file,
 )
 
@@ -32,11 +33,6 @@ from .tokens import (
 # manually-pasted value from another device is allowed, but reject obviously
 # malformed input early with a clear message.
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
-
-
-def _current_secret() -> Optional[str]:
-    """The secret currently in effect (env wins over file), or None."""
-    return os.environ.get("ECOSYSTEM_HMAC_SECRET") or _read_secret_file()
 
 
 def secret_status() -> dict:
@@ -65,7 +61,8 @@ def apply_secret(value: str, allow_overwrite: bool = False) -> dict:
 
     Raises ``ValueError`` for malformed input, the dev default, or an attempt to
     change an already-configured secret without ``allow_overwrite`` (overwrite
-    protection — the route gates this to a confirmed, loopback request)."""
+    protection — the route gates this to a confirmed, loopback request). A secret
+    file that can't be read counts as configured: it may hold the real secret."""
     value = (value or "").strip()
     if not value:
         raise ValueError("Secret is empty.")
@@ -80,18 +77,21 @@ def apply_secret(value: str, allow_overwrite: bool = False) -> dict:
             "`ecosystem secret generate`)."
         )
 
-    existing = _current_secret()
-    if (
-        existing
-        and existing != DEFAULT_DEV_SECRET
-        and existing != value
-        and not allow_overwrite
-    ):
-        raise ValueError(
-            "A different shared secret is already configured. Re-submit with "
-            "overwrite confirmed to replace it (this will break auth with peers "
-            "that still use the old secret)."
-        )
+    if not allow_overwrite:
+        # Check the file too when the environment has a secret: the file is what
+        # gets replaced, and other apps on this machine read it.
+        try:
+            configured = {os.environ.get("ECOSYSTEM_HMAC_SECRET"), _load_secret_file()}
+        except SecretFileError as e:
+            raise ValueError(
+                f"{e} Re-submit with overwrite confirmed to replace it."
+            ) from e
+        if configured - {None, "", DEFAULT_DEV_SECRET, value}:
+            raise ValueError(
+                "A different shared secret is already configured. Re-submit with "
+                "overwrite confirmed to replace it (this will break auth with peers "
+                "that still use the old secret)."
+            )
 
     write_secret(value)
     return secret_status()

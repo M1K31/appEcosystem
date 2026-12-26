@@ -64,12 +64,17 @@ An unsigned or badly-signed request is rejected before your handler runs.
 
 `get_ecosystem_secret()` resolves in this order:
 
-1. the `ECOSYSTEM_SECRET` environment variable
+1. the `ECOSYSTEM_HMAC_SECRET` environment variable
 2. the file-backed store at `~/.config/ecosystem/secret.env` (mode `0600`)
 
 Every service on a machine must resolve the *same* secret, or signatures will
 not verify. Use `ecosystem_auth.setup.generate_secret()` /
 `apply_secret()` to provision one.
+
+`ensure_ecosystem_secret()` creates the file only when there is none. If a file
+exists but can't be read or holds no usable secret, it is left unchanged and
+`SecretFileError` names it: replacing it would lock out every app and device
+that has the old secret.
 
 ## License
 
