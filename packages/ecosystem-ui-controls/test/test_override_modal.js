@@ -87,7 +87,7 @@ test("Tab is trapped at both ends of the dialog and left alone in the middle", (
     assert.deepStrictEqual(log, ["first", "last", "first"]);
 });
 
-test("a rejected submit clears the TOTP and the passkey assertion", () => {
+test("a rejected submit clears the TOTP but keeps a verified passkey", () => {
     const modal = makeHarness().create("ecosystem-override-modal");
     modal.setAttribute("open", "");
     const drafts = [];
@@ -100,8 +100,41 @@ test("a rejected submit clears the TOTP and the passkey assertion", () => {
     assert.ok(modal._errors.length > 0);
     assert.strictEqual(drafts.at(-1).totp_code, "");   // not carried into the re-render
 
-    modal.setPasskeyAssertion("one-shot-assertion");
+    // The rejection happens in the browser: the verified step-up token was never
+    // sent, so it is still good. Dropping it made every retry fail with
+    // "Complete Passkey (WebAuthn) verification before applying override."
+    modal.setPasskeyAssertion("step-up-token");
     modal._collectAndSubmit();
+    assert.strictEqual(modal._passkeyAssertion, "step-up-token");
+    assert.ok(modal.shadowRoot.innerHTML.includes("Passkey Ready"));
+
+    modal._collectAndSubmit();          // the operator tries again
+    assert.ok(!modal._errors.some((e) => /Complete Passkey/.test(e)), JSON.stringify(modal._errors));
+});
+
+test("a corrected form submits with the passkey verified before the rejection", () => {
+    const modal = makeHarness().create("ecosystem-override-modal");
+    modal.setAttribute("open", "");
+    modal.setPasskeyAssertion("step-up-token");
+    const root = modal.shadowRoot;
+    root.querySelectorAll = (sel) => {
+        if (!sel.includes(":checked")) return [];
+        return [{ value: sel.includes("action_classes") ? "investigate" : "openeye" }];
+    };
+    const fill = (reason) => {
+        root.querySelector('select[name="duration"]').value = "30m";
+        root.querySelector('input[name="reason"]').value = reason;
+    };
+    const submits = () => modal.events.filter((e) => e.type === "ecosystem-override-submit");
+
+    fill("short");
+    modal._collectAndSubmit();
+    assert.strictEqual(submits().length, 0);
+
+    fill("Planned maintenance window");
+    modal._collectAndSubmit();
+    assert.strictEqual(submits().length, 1, JSON.stringify(modal._errors));
+    assert.deepStrictEqual(submits()[0].detail.step_up, { method: "passkey", credential: "step-up-token" });
     assert.strictEqual(modal._passkeyAssertion, "");
 });
 

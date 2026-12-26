@@ -844,11 +844,11 @@ function createComponentClasses(BaseElement) {
 
             if (!result.valid) {
                 this._errors = result.errors;
-                // Clear the step-up credential after every submit attempt: a TOTP is
-                // single-use/time-boxed and a passkey assertion is one-shot, so the
-                // operator should re-enter one rather than reuse a stale value.
+                // A typed TOTP expires in seconds, so ask for a fresh one. A verified
+                // passkey is a step-up token that lasts minutes and was never sent
+                // (this rejection happened in the browser), so keep it: clearing it
+                // here failed every retry with "Complete Passkey verification".
                 if (totpEl) totpEl.value = "";
-                this._passkeyAssertion = "";
                 this.render();
                 return;
             }
