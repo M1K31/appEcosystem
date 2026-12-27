@@ -941,8 +941,12 @@ def cmd_totp_recover(
     list_only: bool = False,
     confirm: bool = False,
     store_path: str | None = None,
+    passkeys: bool = False,
 ) -> int:
     """Local-only CLI recovery for a lost TOTP second factor.
+
+    With ``passkeys`` the operator's passkeys and device keys are removed too,
+    for when none of the factors is left to verify with.
 
     Never exposed over HTTP: requires direct shell access to the host running
     the ecosystem hub and holding ``step_up_credentials.json``.
@@ -969,6 +973,7 @@ def cmd_totp_recover(
         if not list_only:
             print("\nTo reset a lost TOTP factor locally, run:")
             print("  ecosystem totp-recover <operator_id> --yes")
+            print("If the passkey is lost too, add --passkeys.")
         return 0
 
     if not confirm:
@@ -978,7 +983,14 @@ def cmd_totp_recover(
         )
         return 2
 
+    dropped = 0
+    if passkeys:
+        dropped = auth.reset_keys(operator_id)
+        print(f"Removed {dropped} passkey(s) or device key(s) for operator '{operator_id}'.")
+
     removed = auth.reset_totp(operator_id)
+    if not removed and dropped:
+        return 0
     if not removed:
         print(f"No TOTP factor found for operator '{operator_id}' in {auth.store_path}.")
         return 1
@@ -987,6 +999,8 @@ def cmd_totp_recover(
         f"TOTP factor removed for operator '{operator_id}' in {auth.store_path}. "
         "Re-enroll a new authenticator app from the dashboard on loopback."
     )
+    if auth.has_any_enrolled_operator():
+        print("Another factor is still enrolled: verify with it first, or add --passkeys if it is lost.")
     return 0
 
 

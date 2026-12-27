@@ -76,5 +76,6 @@ flowchart TD
 - **Threat**: An adversary uses voice commands ("resume", "turn restrictions off") or wall mirror taps to gain administrative control.
 - **Mitigation**:
   - Voice recognition intents and ambient displays inherit zero administrative rights.
+  - Once any second factor exists on the hub, enrolling another for any operator requires step-up. The very first one is trusted to whoever is on the host.
   - Privileged state transitions (resume, approve, deny, restrictions off) strictly reject ambient and voice callers with `ECOSYSTEM_POLICY_FORBIDDEN`.
 

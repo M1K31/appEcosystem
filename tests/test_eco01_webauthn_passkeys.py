@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from fastapi.testclient import TestClient
 
 from ecosystem_policy.step_up import StepUpAuthenticator
+from tests.test_passkey_registration_proof import Device
 
 
 def _b64u(data: bytes) -> str:
@@ -180,11 +181,8 @@ def test_registry_webauthn_routes_end_to_end_resume_freeze(tmp_path: Path, monke
 
     from registry.app import app
 
-    priv = ec.generate_private_key(ec.SECP256R1())
-    spki_der = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
+    device = Device("Y3JlZC1yb3V0ZS0wMDE")
+    priv = device.key
 
     with TestClient(app) as client:
         # 0. Control Plane UI exposes Passkey enrollment & verification controls
@@ -199,12 +197,8 @@ def test_registry_webauthn_routes_end_to_end_resume_freeze(tmp_path: Path, monke
 
         r_reg = client.post(
             "/auth/step-up/passkey/register",
-            json={
-                "operator_id": "admin",
-                "credential_id": "cred-route-001",
-                "public_key_spki_b64": _b64u(spki_der),
-                "label": "YubiKey 5C",
-            },
+            headers={"Origin": "http://localhost:8500"},
+            json={**device.registration(r_opts.json()["challenge"]), "label": "YubiKey 5C"},
         )
         assert r_reg.status_code == 200
 
@@ -228,7 +222,7 @@ def test_registry_webauthn_routes_end_to_end_resume_freeze(tmp_path: Path, monke
             headers={"Origin": "http://localhost:8500"},
             json={
                 "operator_id": "admin",
-                "credential_id": "cred-route-001",
+                "credential_id": device.credential_id,
                 "challenge": challenge,
                 "signature": _b64u(sig),
                 "authenticator_data": _b64u(auth_data),

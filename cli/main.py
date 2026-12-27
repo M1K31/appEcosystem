@@ -97,6 +97,7 @@ def main():
     totp_parser.add_argument("operator_id", nargs="?", default=None, help="Operator ID to recover (omit to list)")
     totp_parser.add_argument("--list", action="store_true", dest="list_only", help="List enrolled operators and factor counts")
     totp_parser.add_argument("--yes", action="store_true", dest="confirm", help="Confirm removing the operator's TOTP secret")
+    totp_parser.add_argument("--passkeys", action="store_true", help="Also remove the operator's passkeys and device keys")
     totp_parser.add_argument("--store-path", dest="store_path", default=None, help="Optional override path to step_up_credentials.json")
 
     compact_parser = sub.add_parser(
@@ -150,6 +151,7 @@ def main():
             list_only=getattr(args, "list_only", False),
             confirm=getattr(args, "confirm", False),
             store_path=getattr(args, "store_path", None),
+            passkeys=getattr(args, "passkeys", False),
         ))
     elif args.command == "compact":
         sys.exit(cmd_compact(

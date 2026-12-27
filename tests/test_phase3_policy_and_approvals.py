@@ -364,6 +364,10 @@ def test_hub_control_plane_routes_and_ui(monkeypatch, tmp_path):
         ed_pub_b64 = base64.urlsafe_b64encode(
             ed_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         ).decode("ascii").rstrip("=")
+        reg_opts = client.post(
+            "/auth/step-up/passkey/register/options",
+            json={"operator_id": "admin", "step_up_token": step_up_token},
+        ).json()
         reg_r = client.post(
             "/auth/step-up/passkey/register",
             json={
@@ -372,7 +376,7 @@ def test_hub_control_plane_routes_and_ui(monkeypatch, tmp_path):
                 "public_key": ed_pub_b64,
                 "algorithm": "ED25519",
                 "label": "iOS Shortcut Key",
-                "step_up_token": step_up_token,
+                "challenge": reg_opts["challenge"],
             },
         )
         assert reg_r.status_code == 200
