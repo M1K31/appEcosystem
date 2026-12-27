@@ -985,8 +985,7 @@ def cmd_totp_recover(
 
     dropped = 0
     if passkeys:
-        for item in auth.list_passkeys(operator_id):
-            dropped += auth.remove_passkey(operator_id, item["credential_id"])
+        dropped = auth.reset_keys(operator_id)
         print(f"Removed {dropped} passkey(s) or device key(s) for operator '{operator_id}'.")
 
     removed = auth.reset_totp(operator_id)

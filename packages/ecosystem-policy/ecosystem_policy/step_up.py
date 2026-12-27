@@ -456,6 +456,21 @@ class StepUpAuthenticator:
                 self._save(data)
             return removed
 
+    def reset_keys(self, operator_id: str) -> int:
+        """Local-only recovery: remove an operator's passkeys and device keys.
+
+        Returns how many were removed. Keeps the TOTP secret.
+        """
+        with self._lock:
+            data = self._load()
+            op = data["operators"].get(str(operator_id or "").strip())
+            if not isinstance(op, dict):
+                return 0
+            removed = sum(len(op.pop(kind, None) or {}) for kind in ("passkeys", "device_keys"))
+            if removed:
+                self._save(data)
+            return removed
+
     def create_challenge(
         self,
         operator_id: str,

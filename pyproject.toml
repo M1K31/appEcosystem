@@ -46,7 +46,7 @@ dependencies = [
     # The registry imports these at module scope (policy engine, capability
     # registry, voice router); they were previously only available from a
     # checkout, so a PyPI install of the registry could not start.
-    "appecosystem-policy>=0.4.0",
+    "appecosystem-policy>=0.4.1",  # 0.4.1: proof for enrolling factors, called by registry/policy_routes.py
     "appecosystem-hub>=0.3.1",  # 0.3.1: policy_target(known_device_ids=...), passed by registry/commands.py
     "appecosystem-voice>=0.1.0",
     "appecosystem-ai>=0.3.1",  # 0.3.1: a selected model applies to every text task

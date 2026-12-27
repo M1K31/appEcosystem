@@ -119,3 +119,16 @@ def test_cmd_totp_recover_can_drop_lost_passkeys(tmp_path: Path, capsys):
 
     assert cmd_totp_recover("owner", confirm=True, passkeys=True, store_path=str(store)) == 0
     assert auth.has_any_enrolled_operator() is False
+
+
+def test_cmd_totp_recover_drops_a_lone_device_key(tmp_path: Path):
+    """A device key kept in its own list also counts as a factor, so it must go too."""
+    store = tmp_path / "step_up_credentials.json"
+    auth = StepUpAuthenticator(store_path=store, signing_secret="wp8-test-secret")
+    data = auth._load()
+    data["operators"]["owner"] = {"passkeys": {}, "device_keys": {"phone": {"label": "phone"}}}
+    auth._save(data)
+    assert auth.has_any_enrolled_operator() is True
+
+    assert cmd_totp_recover("owner", confirm=True, passkeys=True, store_path=str(store)) == 0
+    assert auth.has_any_enrolled_operator() is False
