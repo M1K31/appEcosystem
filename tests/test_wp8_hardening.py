@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
 from cli.commands import cmd_totp_recover
 from ecosystem_policy.approval_queue import LocalApprovalQueue
 from ecosystem_policy.step_up import StepUpAuthenticator, compute_totp
@@ -95,3 +98,24 @@ def test_cmd_totp_recover_cli(tmp_path: Path, capsys):
 
     # Missing operator returns 1
     assert cmd_totp_recover("owner", confirm=True, store_path=str(store)) == 1
+
+
+def test_cmd_totp_recover_can_drop_lost_passkeys(tmp_path: Path, capsys):
+    """Losing every factor must not lock the owner out: the host can clear them."""
+    store = tmp_path / "step_up_credentials.json"
+    auth = StepUpAuthenticator(store_path=store, signing_secret="wp8-test-secret")
+    auth.enroll_totp("owner")
+    pem = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    auth.register_passkey("owner", "key-1", pem.decode())
+
+    assert cmd_totp_recover("owner", confirm=False, passkeys=True, store_path=str(store)) == 2
+    assert auth.has_enrolled_factors("owner")["passkey"] is True
+
+    assert cmd_totp_recover("owner", confirm=True, store_path=str(store)) == 0
+    assert "--passkeys" in capsys.readouterr().out
+    assert auth.has_enrolled_factors("owner")["passkey"] is True
+
+    assert cmd_totp_recover("owner", confirm=True, passkeys=True, store_path=str(store)) == 0
+    assert auth.has_any_enrolled_operator() is False

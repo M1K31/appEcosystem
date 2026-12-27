@@ -103,6 +103,24 @@ def _resolve_step_up_claims(
     )
 
 
+def _prove_enrolment(step_up_svc: Any, operator_id: str, payload: dict[str, Any], request: Request) -> str | None:
+    """Require step-up before enrolling a factor; returns who proved it.
+
+    Only the very first factor on the hub needs none. The check covers every
+    operator, not just the named one: otherwise anyone could name an operator
+    with no factors, enrol a key for it, and pass step-up with that key.
+    """
+    if not step_up_svc.has_any_enrolled_operator():
+        return None
+    claims = _resolve_step_up_claims(step_up_svc, payload, request)
+    if any(step_up_svc.has_enrolled_factors(operator_id).values()) and claims.get("sub") != operator_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Verify with this operator's own second factor to change it",
+        )
+    return str(claims["sub"])
+
+
 def _duration_to_seconds(raw: Any) -> tuple[int | None, bool]:
     if raw == "until_revoked":
         return None, True
@@ -477,10 +495,7 @@ async def enroll_totp(
         raise HTTPException(status_code=404, detail="Not Found")
 
     operator_id = str(payload.get("operator_id") or "admin").strip()
-    existing = step_up.has_enrolled_factors(operator_id)
-    if existing.get("totp"):
-        # Re-enrolling requires proving current step-up
-        _resolve_step_up_claims(step_up, payload, request)
+    _prove_enrolment(step_up, operator_id, payload, request)
     return step_up.enroll_totp(operator_id)
 
 
@@ -536,15 +551,14 @@ async def passkey_register_options(
         raise HTTPException(status_code=404, detail="Not Found")
 
     operator_id = str(payload.get("operator_id") or "admin").strip()
-    existing = step_up.has_enrolled_factors(operator_id)
-    if any(existing.values()):
-        _resolve_step_up_claims(step_up, payload, request)
+    proven_by = _prove_enrolment(step_up, operator_id, payload, request)
     rp_id = _resolve_webauthn_rp_id(request, payload)
     return step_up.create_passkey_registration_options(
         operator_id,
         rp_id=rp_id,
         rp_name=str(payload.get("rp_name") or "appEcosystem"),
         display_name=payload.get("display_name"),
+        step_up_by=proven_by,
     )
 
 
@@ -569,13 +583,26 @@ async def register_passkey(
             status_code=400,
             detail="credential_id and public_key (or public_key_spki_b64) are required",
         )
-    # Registering (or rotating) a passkey when the operator already has ANY
-    # enrolled factor requires proving current step-up — mirrors enroll_totp and
-    # closes the "register your own passkey without authentication" bypass.
-    existing = step_up.has_enrolled_factors(operator_id)
-    if any(existing.values()):
-        _resolve_step_up_claims(step_up, payload, request)
+    # The challenge comes from the options route, which asks for step-up. It is
+    # single-use and bound to this operator, so it carries that proof here: a
+    # typed TOTP code could not be used a second time.
+    challenge = str(payload.get("challenge") or "").strip()
+    if not challenge:
+        raise HTTPException(status_code=400, detail="challenge from /auth/step-up/passkey/register/options is required")
+    rp_id = _resolve_webauthn_rp_id(request, payload)
     try:
+        # A browser passkey arrives with the browser's creation response. A
+        # device key (iOS Shortcut) is a bare public key and has none.
+        if pub_key_spki:
+            step_up.check_registration_response(
+                client_data_json_b64=str(payload.get("client_data_json") or ""),
+                authenticator_data_b64=str(payload.get("authenticator_data") or ""),
+                public_key_spki_b64=pub_key_spki,
+                credential_id=cred_id,
+                challenge=challenge,
+                origin=(request.headers.get("origin") or "").strip().rstrip("/"),
+                rp_id=rp_id,
+            )
         return step_up.register_passkey(
             operator_id,
             cred_id,
@@ -583,10 +610,13 @@ async def register_passkey(
             algorithm=str(payload.get("algorithm") or "ES256"),
             label=str(payload.get("label") or "Operator Passkey"),
             public_key_spki_b64=pub_key_spki,
-            rp_id=_resolve_webauthn_rp_id(request, payload),
+            rp_id=rp_id,
             transports=payload.get("transports") if isinstance(payload.get("transports"), list) else None,
-            registration_challenge=payload.get("challenge"),
+            registration_challenge=challenge,
+            require_proof=True,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1766,6 +1796,8 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
           reportFailure(opts.detail || "Step-up verification required to enroll an additional passkey");
           return;
         }
+        // A typed code works once and has now been used.
+        totpInput.value = "";
         const cred = await navigator.credentials.create({
           publicKey: {
             challenge: b64urlToBuf(opts.challenge),
@@ -1778,7 +1810,8 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
             excludeCredentials: (opts.excludeCredentials || []).map((c) => ({ ...c, id: b64urlToBuf(c.id) })),
           }
         });
-        if (!cred || !cred.response || typeof cred.response.getPublicKey !== "function") {
+        if (!cred || !cred.response || typeof cred.response.getPublicKey !== "function"
+            || typeof cred.response.getAuthenticatorData !== "function") {
           reportFailure("Browser did not expose SPKI public key; try Safari 15+, Chrome 105+, or Firefox 119+");
           return;
         }
@@ -1786,13 +1819,16 @@ CONTROL_PLANE_HTML = """<!DOCTYPE html>
         const regRes = await fetch("/auth/step-up/passkey/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(activeStepUpPayload({
+          body: JSON.stringify({
             operator_id: "admin",
             credential_id: cred.id,
+            challenge: opts.challenge,
+            client_data_json: bufToB64url(cred.response.clientDataJSON),
+            authenticator_data: bufToB64url(cred.response.getAuthenticatorData()),
             public_key_spki_b64: bufToB64url(spkiBuf),
             label: "Browser Passkey",
             transports: typeof cred.response.getTransports === "function" ? cred.response.getTransports() : [],
-          }))
+          })
         });
         const regData = await regRes.json();
         if (!regRes.ok) {

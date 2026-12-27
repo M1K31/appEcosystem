@@ -311,6 +311,56 @@ class StepUpAuthenticator:
                 raise ValueError("ES256 passkey requires a P-256 (SECP256R1) EC public key")
         return cleaned, alg
 
+    @staticmethod
+    def check_registration_response(
+        *,
+        client_data_json_b64: str,
+        authenticator_data_b64: str,
+        public_key_spki_b64: str,
+        credential_id: str,
+        challenge: str,
+        origin: str,
+        rp_id: str,
+    ) -> None:
+        """Check what the browser returned when it created a passkey (WebAuthn 7.1).
+
+        Raises ``ValueError`` unless the passkey was created for this challenge,
+        on this site, after a Touch ID / PIN check, and the key and credential id
+        are the ones the authenticator reported. Attestation is "none", so this
+        does not prove which make of authenticator holds the key.
+        """
+        from urllib.parse import urlsplit
+
+        def decode(value: str) -> bytes:
+            return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+        client = json.loads(decode(client_data_json_b64))
+        auth, key, cred = decode(authenticator_data_b64), decode(public_key_spki_b64), decode(credential_id)
+        if not isinstance(client, dict) or client.get("type") != "webauthn.create":
+            raise ValueError("not a passkey registration")
+        if not hmac.compare_digest(str(client.get("challenge") or "").encode(), challenge.encode()):
+            raise ValueError("challenge mismatch")
+        host = urlsplit(origin).hostname or ""
+        if (
+            client.get("origin") != origin
+            or not StepUpAuthenticator._is_allowed_webauthn_origin(origin, origin)
+            or not (host == rp_id or host.endswith(f".{rp_id}"))
+        ):
+            raise ValueError("origin mismatch")
+        # rpIdHash (32), flags (1), signCount (4), aaguid (16), id length (2), id, key
+        if len(auth) < 55 or not hmac.compare_digest(auth[:32], hashlib.sha256(rp_id.encode()).digest()):
+            raise ValueError("site mismatch")
+        if auth[32] & 0x45 != 0x45:  # user present, user verified, credential included
+            raise ValueError("the user was not verified")
+        id_end = 55 + int.from_bytes(auth[53:55], "big")
+        if not cred or auth[55:id_end] != cred:
+            raise ValueError("credential id mismatch")
+        # An SPKI key ends in its raw bytes: x and y for P-256, one value for
+        # Ed25519. The authenticator reports the same values in COSE encoding.
+        raw = [key[-64:-32], key[-32:]] if len(key) > 64 else [key[-32:]]
+        if any(len(part) != 32 or part not in auth[id_end:] for part in raw):
+            raise ValueError("public key mismatch")
+
     def register_passkey(
         self,
         operator_id: str,
@@ -323,8 +373,14 @@ class StepUpAuthenticator:
         rp_id: str = "localhost",
         transports: list[str] | None = None,
         registration_challenge: str | None = None,
+        require_proof: bool = False,
     ) -> dict[str, Any]:
-        """Register a WebAuthn Passkey (ES256 P-256 PEM/SPKI or Ed25519) or iOS Shortcut device key."""
+        """Register a WebAuthn Passkey (ES256 P-256 PEM/SPKI or Ed25519) or iOS Shortcut device key.
+
+        With ``require_proof`` a challenge is mandatory and, once anyone has a
+        factor in this store, it must be one issued after step-up (by the operator
+        themself if they have a factor). Otherwise raises ``PermissionError``.
+        """
         stored_key, resolved_alg = self._normalize_passkey_public_key(
             public_key_pem_or_b64,
             algorithm=algorithm,
@@ -334,7 +390,7 @@ class StepUpAuthenticator:
             raise ValueError("A valid public key (PEM, raw Ed25519 b64, or SPKI DER b64url) is required")
         now = time.time()
         with self._lock:
-            if registration_challenge is not None:
+            if registration_challenge is not None or require_proof:
                 ch = self._challenges.pop(registration_challenge, None)
                 if (
                     not ch
@@ -343,6 +399,17 @@ class StepUpAuthenticator:
                     or ch.get("expires_at", 0) < now
                 ):
                     raise ValueError("Invalid or expired registration challenge")
+                # Checked again here because a factor may have been added since the
+                # challenge was issued. An account's own factors guard it; an
+                # enrolled colleague may only set up an account that has none.
+                proven_by = ch.get("step_up_by")
+                has_own = any(self.has_enrolled_factors(operator_id).values())
+                if has_own:
+                    allowed = proven_by == operator_id
+                else:
+                    allowed = proven_by is not None or not self.has_any_enrolled_operator()
+                if require_proof and not allowed:
+                    raise PermissionError("A second factor is already enrolled; verify with it and start again")
             data = self._load()
             op = data["operators"].setdefault(operator_id, {"passkeys": {}, "device_keys": {}})
             rec = {
@@ -396,6 +463,7 @@ class StepUpAuthenticator:
         ttl_seconds: int = 120,
         purpose: str = "authentication",
         rp_id: str | None = None,
+        step_up_by: str | None = None,
     ) -> dict[str, Any]:
         challenge = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
         now = time.time()
@@ -407,6 +475,7 @@ class StepUpAuthenticator:
                 "expires_at": now + ttl_seconds,
                 "purpose": purpose,
                 "rp_id": rp_id,
+                "step_up_by": step_up_by,
             }
         return {"challenge": challenge, "expires_at": now + ttl_seconds}
 
@@ -418,9 +487,16 @@ class StepUpAuthenticator:
         rp_name: str = "appEcosystem",
         display_name: str | None = None,
         ttl_seconds: int = 120,
+        step_up_by: str | None = None,
     ) -> dict[str, Any]:
         """Build WebAuthn PublicKeyCredentialCreationOptions for Touch ID / Face ID / YubiKey."""
-        ch = self.create_challenge(operator_id, ttl_seconds=ttl_seconds, purpose="registration", rp_id=rp_id)
+        ch = self.create_challenge(
+            operator_id,
+            ttl_seconds=ttl_seconds,
+            purpose="registration",
+            rp_id=rp_id,
+            step_up_by=step_up_by,
+        )
         existing = self.list_passkeys(operator_id)
         user_id_b64 = base64.urlsafe_b64encode(
             hashlib.sha256(f"appecosystem:{operator_id}".encode("utf-8")).digest()

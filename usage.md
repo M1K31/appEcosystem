@@ -337,7 +337,12 @@ ecosystem totp-recover --list
 # Remove the lost TOTP factor (preserves passkeys and device keys)
 ecosystem totp-recover admin --yes
 # Then re-enroll a new authenticator app from the dashboard on loopback.
+
+# If the passkey is lost as well, remove every factor and start again
+ecosystem totp-recover admin --passkeys --yes
 ```
+
+Only the first factor on a hub can be enrolled without proof. While any TOTP, passkey or device key exists, for any operator, adding another one needs step-up. Registering a passkey or device key over HTTP needs the `challenge` from `POST /auth/step-up/passkey/register/options`; browser passkeys also need `client_data_json` and `authenticator_data`.
 
 ---
 
