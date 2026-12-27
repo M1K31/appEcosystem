@@ -22,8 +22,9 @@ import secrets
 import struct
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import quote
 
 from cryptography.exceptions import InvalidSignature
@@ -57,6 +58,14 @@ def compute_totp(secret_b32: str, *, timestamp: float | None = None, period: int
     offset = digest[-1] & 0x0F
     code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10**digits)
     return str(code_int).zfill(digits)
+
+
+class StepUpStoreError(RuntimeError):
+    """The second-factor store exists but cannot be used.
+
+    Not a ``ValueError``: callers turn those into "wrong code", and a damaged
+    store must never pass for one with no factors in it.
+    """
 
 
 class StepUpAuthenticator:
@@ -94,15 +103,48 @@ class StepUpAuthenticator:
         return get_ecosystem_secret()
 
     def _load(self) -> dict[str, Any]:
-        if not self.store_path.is_file():
-            return {"operators": {}}
+        """Read the store. Only a missing file means that nobody has enrolled yet.
+
+        Anything else unusable is refused: treating it as empty would let the
+        next caller enrol without proof and then overwrite every credential.
+        """
         try:
             data = json.loads(self.store_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("operators"), dict):
-                return data
-        except Exception:
-            pass
-        return {"operators": {}}
+        except FileNotFoundError:
+            return {"operators": {}}
+        except OSError as exc:
+            raise StepUpStoreError(f"The second-factor store cannot be read ({exc.strerror})") from exc
+        except ValueError as exc:
+            raise StepUpStoreError("The second-factor store is damaged") from exc
+        operators = data.get("operators") if isinstance(data, dict) else None
+        if not isinstance(operators, dict) or not all(isinstance(op, dict) for op in operators.values()):
+            raise StepUpStoreError("The second-factor store is damaged")
+        return data
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        """Hold the store for one load, change and save, across processes.
+
+        The hub and ``ecosystem totp-recover`` each rewrite the whole file, so
+        without this one could write back what the other just removed. The lock
+        is a separate file because every save replaces the store itself. Do not
+        nest: a second lock on the same file would wait for the first forever.
+        """
+        with self._lock:
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.store_path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                if os.name == "nt":  # pragma: no cover - Windows
+                    import msvcrt
+
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)  # also releases the lock
 
     def _save(self, data: dict[str, Any]) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +160,7 @@ class StepUpAuthenticator:
 
     def enroll_totp(self, operator_id: str, *, issuer: str = "appEcosystem") -> dict[str, str]:
         secret = generate_totp_secret()
-        with self._lock:
+        with self._exclusive():
             data = self._load()
             op = data["operators"].setdefault(operator_id, {"passkeys": {}, "device_keys": {}})
             op["totp_secret"] = secret
@@ -177,7 +219,7 @@ class StepUpAuthenticator:
         op_id = str(operator_id or "").strip()
         if not op_id:
             return False
-        with self._lock:
+        with self._exclusive():
             data = self._load()
             op = data["operators"].get(op_id)
             if not isinstance(op, dict) or not op.get("totp_secret"):
@@ -389,7 +431,7 @@ class StepUpAuthenticator:
         if not stored_key:
             raise ValueError("A valid public key (PEM, raw Ed25519 b64, or SPKI DER b64url) is required")
         now = time.time()
-        with self._lock:
+        with self._exclusive():
             if registration_challenge is not None or require_proof:
                 ch = self._challenges.pop(registration_challenge, None)
                 if (
@@ -446,7 +488,7 @@ class StepUpAuthenticator:
 
     def remove_passkey(self, operator_id: str, credential_id: str) -> bool:
         """Remove a single enrolled passkey by credential_id."""
-        with self._lock:
+        with self._exclusive():
             data = self._load()
             op = data["operators"].get(operator_id)
             if not isinstance(op, dict):
@@ -461,7 +503,7 @@ class StepUpAuthenticator:
 
         Returns how many were removed. Keeps the TOTP secret.
         """
-        with self._lock:
+        with self._exclusive():
             data = self._load()
             op = data["operators"].get(str(operator_id or "").strip())
             if not isinstance(op, dict):
@@ -658,7 +700,7 @@ class StepUpAuthenticator:
             return None
 
         if new_sign_count is not None:
-            with self._lock:
+            with self._exclusive():
                 data = self._load()
                 stored = data["operators"].get(operator_id, {}).get("passkeys", {}).get(credential_id)
                 if not isinstance(stored, dict):

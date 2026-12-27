@@ -1,0 +1,129 @@
+"""The second-factor store fails closed, and no process undoes another's save."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cli.commands import cmd_totp_recover
+from ecosystem_policy import step_up
+from ecosystem_policy.step_up import StepUpAuthenticator
+
+DAMAGED = {
+    "empty": b"",
+    "cut short": b'{"operators": {"admin": {"totp_secret": "ABC',
+    "not text": b"\xff\xfe\x00",
+    "wrong shape": b"[]",
+    "no operators": b"{}",
+    "operator is not a record": b'{"operators": {"admin": null}}',
+}
+
+
+def _auth(path) -> StepUpAuthenticator:
+    return StepUpAuthenticator(store_path=path, signing_secret="store-safety-test")
+
+
+def test_no_file_is_a_first_use(tmp_path):
+    auth = _auth(tmp_path / "store.json")
+    assert auth.has_any_enrolled_operator() is False
+    assert auth.list_operators() == []
+    assert auth.enroll_totp("admin")["secret"]
+
+
+@pytest.mark.parametrize("content", DAMAGED.values(), ids=DAMAGED)
+def test_a_damaged_store_is_refused_and_left_alone(tmp_path, content):
+    path = tmp_path / "store.json"
+    path.write_bytes(content)
+    auth = _auth(path)
+    for call in (
+        auth.has_any_enrolled_operator,
+        auth.list_operators,
+        lambda: auth.has_enrolled_factors("admin"),
+        lambda: auth.enroll_totp("admin"),
+        lambda: auth.verify_totp_and_issue_token("admin", "123456"),
+        lambda: auth.reset_keys("admin"),
+    ):
+        with pytest.raises(step_up.StepUpStoreError):
+            call()
+    assert path.read_bytes() == content
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permissions")
+def test_an_unreadable_store_is_refused(tmp_path):
+    path = tmp_path / "store.json"
+    _auth(path).enroll_totp("admin")
+    path.chmod(0)
+    with pytest.raises(step_up.StepUpStoreError):
+        _auth(path).has_any_enrolled_operator()
+
+
+def test_the_hub_refuses_enrolment_but_can_still_freeze(tmp_path, monkeypatch):
+    monkeypatch.setenv("ECOSYSTEM_HMAC_SECRET", "e" * 64)
+    for name in (
+        "ECOSYSTEM_REGISTRY_FILE", "ECOSYSTEM_CAPABILITIES_FILE", "ECOSYSTEM_NOTIFICATIONS_DB",
+        "ECOSYSTEM_AI_PROFILE_FILE", "ECOSYSTEM_POLICY_KEY_DIR", "ECOSYSTEM_POLICY_STATE_FILE",
+        "ECOSYSTEM_STEP_UP_FILE", "ECOSYSTEM_APPROVALS_DB",
+    ):
+        monkeypatch.setenv(name, str(tmp_path / name.lower()))
+    store = tmp_path / "ecosystem_step_up_file"
+    store.write_bytes(b"{")
+    from registry.app import app
+
+    with TestClient(app) as client:
+        for path in ("totp/enroll", "passkey/register/options"):
+            response = client.post(f"/auth/step-up/{path}", json={"operator_id": "admin"})
+            assert response.status_code == 503
+            assert "totp-recover" in response.json()["detail"]
+        assert client.post("/policy/freeze", json={"reason": "test"}).status_code == 200
+        assert client.post("/policy/resume", json={"totp_code": "123456"}).status_code == 503
+        assert client.get("/policy/state").json()["frozen"] is True
+    assert store.read_bytes() == b"{"
+
+
+def test_recovery_explains_a_damaged_store(tmp_path, capsys):
+    path = tmp_path / "store.json"
+    path.write_bytes(b"{")
+    assert cmd_totp_recover(list_only=True, store_path=str(path)) == 1
+    assert cmd_totp_recover("admin", confirm=True, passkeys=True, store_path=str(path)) == 1
+    out = capsys.readouterr().out
+    assert str(path) in out and "backup" in out
+    assert path.read_bytes() == b"{"
+
+
+def test_a_save_in_one_process_waits_for_another(tmp_path, monkeypatch):
+    """The hub must not write back keys that recovery removed meanwhile."""
+    path = tmp_path / "store.json"
+    hub = _auth(path)
+    hub.enroll_totp("owner")
+    hub.register_passkey("owner", "lost", "cmF3", algorithm="ED25519")
+
+    loaded, recovery = threading.Event(), []
+    real_load = hub._load
+
+    def load_then_pause():
+        data = real_load()
+        if not loaded.is_set():
+            loaded.set()
+            recovery.append(subprocess.Popen([
+                sys.executable, "-c",
+                "import sys; sys.path[:0] = sys.argv[2].split('|');"
+                "from ecosystem_policy.step_up import StepUpAuthenticator as S;"
+                "print('ready', flush=True); print(S(store_path=sys.argv[1]).reset_keys('owner'), flush=True)",
+                str(path), "|".join(p for p in sys.path if p),
+            ], stdout=subprocess.PIPE, text=True))
+            assert recovery[0].stdout.readline().strip() == "ready"
+            # Without a shared lock it finishes in here, and is then overwritten.
+            with pytest.raises(subprocess.TimeoutExpired):
+                recovery[0].wait(timeout=1.5)
+        return data
+
+    monkeypatch.setattr(hub, "_load", load_then_pause)
+    hub.register_passkey("owner", "new", "cmF3", algorithm="ED25519")
+    out, _ = recovery[0].communicate(timeout=20)
+    assert out.strip() == "2"
+    assert json.loads(path.read_text())["operators"]["owner"].get("passkeys") is None

@@ -344,6 +344,8 @@ ecosystem totp-recover admin --passkeys --yes
 
 Recovery resets one operator. If other operators are enrolled (`--list` shows them), one of them can verify and enrol you again. If nobody can, repeat the command for each operator listed.
 
+If the credentials file is damaged or unreadable, the hub refuses every action that needs a second factor (Freeze still works) and this command says so without changing the file. Restore it from a backup, or move it away to start again without any enrolled factor.
+
 Only the first factor on a hub can be enrolled without proof. While any TOTP, passkey or device key exists, for any operator, adding another one needs step-up. Registering a passkey or device key over HTTP needs the `challenge` from `POST /auth/step-up/passkey/register/options`; browser passkeys also need `client_data_json` and `authenticator_data`.
 
 ---

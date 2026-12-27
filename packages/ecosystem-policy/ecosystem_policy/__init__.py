@@ -13,6 +13,7 @@ from .models import (
 )
 from .step_up import (
     StepUpAuthenticator,
+    StepUpStoreError,
     build_otpauth_uri,
     compute_totp,
     generate_totp_secret,

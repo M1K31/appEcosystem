@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from typing import Any
 from pathlib import Path
 
 import httpx
@@ -951,10 +952,21 @@ def cmd_totp_recover(
     Never exposed over HTTP: requires direct shell access to the host running
     the ecosystem hub and holding ``step_up_credentials.json``.
     """
-    from ecosystem_policy.step_up import StepUpAuthenticator
+    from ecosystem_policy.step_up import StepUpAuthenticator, StepUpStoreError
 
     auth = StepUpAuthenticator(store_path=store_path)
+    try:
+        return _recover_step_up(auth, operator_id, list_only=list_only, confirm=confirm, passkeys=passkeys)
+    except StepUpStoreError as exc:
+        print(f"{exc}: {auth.store_path}")
+        print("Nothing was changed. Restore the file from a backup if you have one.")
+        print("To start again without any enrolled factor, move the file away and enroll from the dashboard.")
+        return 1
 
+
+def _recover_step_up(
+    auth: Any, operator_id: str | None, *, list_only: bool, confirm: bool, passkeys: bool
+) -> int:
     if list_only or not operator_id:
         operators = auth.list_operators()
         if not operators:

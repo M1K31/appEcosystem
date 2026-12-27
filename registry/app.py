@@ -12,7 +12,10 @@ from typing import Optional
 
 from fastapi import Body, FastAPI, HTTPException, Request, status, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
+
+from ecosystem_policy.step_up import StepUpStoreError
 from pydantic import BaseModel
 from ecosystem_auth.middleware import (
     authenticate_request, require_ecosystem_auth, security_scheme,
@@ -523,6 +526,17 @@ app = FastAPI(
     description="Service discovery and health monitoring for the app ecosystem",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(StepUpStoreError)
+async def _step_up_store_unusable(_request: Request, exc: StepUpStoreError) -> JSONResponse:
+    """Refuse the action and say how to recover, instead of a bare 500."""
+    logger.error("%s", exc)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": f"{exc}. Run `ecosystem totp-recover --list` on the hub's computer."},
+    )
+
 
 def _cors_origins() -> list[str]:
     """Resolve allowed CORS origins from the environment.
