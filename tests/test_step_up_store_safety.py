@@ -127,3 +127,32 @@ def test_a_save_in_one_process_waits_for_another(tmp_path, monkeypatch):
     out, _ = recovery[0].communicate(timeout=20)
     assert out.strip() == "2"
     assert json.loads(path.read_text())["operators"]["owner"].get("passkeys") is None
+
+
+def test_recovery_opens_the_file_the_hub_uses(tmp_path, monkeypatch, capsys):
+    """It used to open ~/.config/ecosystem while the hub kept its file elsewhere."""
+    from cli import commands
+    from registry.app import _create_policy_and_approvals
+
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in ("ECOSYSTEM_STEP_UP_FILE", "ECOSYSTEM_REGISTRY_FILE", "ECOSYSTEM_POLICY_KEY_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ECOSYSTEM_POLICY_KEY_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("ECOSYSTEM_DATA", str(data))
+    _, hub, _ = _create_policy_and_approvals(str(data), None, None)
+    assert commands._hub_step_up_path() == hub.store_path
+    hub.enroll_totp("owner")
+    assert cmd_totp_recover(list_only=True) == 0
+    assert "owner" in capsys.readouterr().out
+
+    monkeypatch.setenv("ECOSYSTEM_REGISTRY_FILE", str(tmp_path / "other" / "registry.json"))
+    assert commands._hub_step_up_path() == tmp_path / "other" / "step_up_credentials.json"
+    monkeypatch.setenv("ECOSYSTEM_STEP_UP_FILE", str(tmp_path / "exact.json"))
+    assert commands._hub_step_up_path() == tmp_path / "exact.json"
+
+
+def test_a_folder_that_cannot_be_written_is_a_store_error(tmp_path):
+    (tmp_path / "file").write_text("")
+    with pytest.raises(step_up.StepUpStoreError):
+        _auth(tmp_path / "file" / "store.json").enroll_totp("admin")

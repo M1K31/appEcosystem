@@ -131,8 +131,11 @@ class StepUpAuthenticator:
         nest: a second lock on the same file would wait for the first forever.
         """
         with self._lock:
-            self.store_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.store_path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                self.store_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(self.store_path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            except OSError as exc:
+                raise StepUpStoreError(f"The second-factor store cannot be changed ({exc.strerror})") from exc
             try:
                 if os.name == "nt":  # pragma: no cover - Windows
                     import msvcrt

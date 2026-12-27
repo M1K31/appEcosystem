@@ -936,6 +936,16 @@ def cmd_doctor(component: str = "gpu") -> int:
     return 1
 
 
+def _hub_step_up_path() -> Path:
+    """The credentials file the hub uses, found the way registry/app.py finds it."""
+    explicit = os.environ.get("ECOSYSTEM_STEP_UP_FILE")
+    if explicit:
+        return Path(explicit).expanduser()
+    registry_file = os.environ.get("ECOSYSTEM_REGISTRY_FILE")
+    data_dir = Path(registry_file).expanduser().parent if registry_file else _resolve_data_dir()
+    return data_dir / "step_up_credentials.json"
+
+
 def cmd_totp_recover(
     operator_id: str | None = None,
     *,
@@ -954,12 +964,12 @@ def cmd_totp_recover(
     """
     from ecosystem_policy.step_up import StepUpAuthenticator, StepUpStoreError
 
-    auth = StepUpAuthenticator(store_path=store_path)
+    auth = StepUpAuthenticator(store_path=store_path or _hub_step_up_path())
     try:
         return _recover_step_up(auth, operator_id, list_only=list_only, confirm=confirm, passkeys=passkeys)
     except StepUpStoreError as exc:
         print(f"{exc}: {auth.store_path}")
-        print("Nothing was changed. Restore the file from a backup if you have one.")
+        print("Recovery did not finish. Restore the file from a backup if you have one.")
         print("To start again without any enrolled factor, move the file away and enroll from the dashboard.")
         return 1
 
