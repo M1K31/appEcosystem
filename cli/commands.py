@@ -940,9 +940,13 @@ def _hub_step_up_path() -> Path:
     """The credentials file the hub uses, found the way registry/app.py finds it."""
     explicit = os.environ.get("ECOSYSTEM_STEP_UP_FILE")
     if explicit:
-        return Path(explicit).expanduser()
+        return Path(explicit)
     registry_file = os.environ.get("ECOSYSTEM_REGISTRY_FILE")
-    data_dir = Path(registry_file).expanduser().parent if registry_file else _resolve_data_dir()
+    if registry_file:
+        data_dir = Path(os.path.dirname(registry_file) or "data")
+    else:
+        # The installed hub gets its paths from its service file, not this shell.
+        data_dir = _resolve_data_dir()
     return data_dir / "step_up_credentials.json"
 
 

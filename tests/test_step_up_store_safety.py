@@ -148,6 +148,8 @@ def test_recovery_opens_the_file_the_hub_uses(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setenv("ECOSYSTEM_REGISTRY_FILE", str(tmp_path / "other" / "registry.json"))
     assert commands._hub_step_up_path() == tmp_path / "other" / "step_up_credentials.json"
+    monkeypatch.setenv("ECOSYSTEM_REGISTRY_FILE", "registry.json")
+    assert str(commands._hub_step_up_path()) == os.path.join("data", "step_up_credentials.json")
     monkeypatch.setenv("ECOSYSTEM_STEP_UP_FILE", str(tmp_path / "exact.json"))
     assert commands._hub_step_up_path() == tmp_path / "exact.json"
 
