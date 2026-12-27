@@ -137,14 +137,17 @@ class StepUpAuthenticator:
             except OSError as exc:
                 raise StepUpStoreError(f"The second-factor store cannot be changed ({exc.strerror})") from exc
             try:
-                if os.name == "nt":  # pragma: no cover - Windows
-                    import msvcrt
+                try:
+                    if os.name == "nt":  # pragma: no cover - Windows
+                        import msvcrt
 
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                else:
-                    import fcntl
+                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # gives up after 10 s
+                    else:
+                        import fcntl
 
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise StepUpStoreError(f"The second-factor store cannot be locked ({exc.strerror})") from exc
                 yield
             finally:
                 os.close(fd)  # also releases the lock

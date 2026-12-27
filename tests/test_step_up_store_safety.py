@@ -158,3 +158,15 @@ def test_a_folder_that_cannot_be_written_is_a_store_error(tmp_path):
     (tmp_path / "file").write_text("")
     with pytest.raises(step_up.StepUpStoreError):
         _auth(tmp_path / "file" / "store.json").enroll_totp("admin")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="patches the POSIX lock")
+def test_a_lock_that_cannot_be_taken_is_a_store_error(tmp_path, monkeypatch):
+    import fcntl
+
+    def refuse(*_args):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(fcntl, "flock", refuse)
+    with pytest.raises(step_up.StepUpStoreError):
+        _auth(tmp_path / "store.json").enroll_totp("admin")
