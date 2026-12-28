@@ -188,6 +188,62 @@ def test_recovery_finds_a_hub_started_by_hand_and_never_guesses(tmp_path, monkey
     assert cmd_totp_recover("installed", confirm=True, store_path=str(other.store_path)) == 0
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions")
+def test_recovery_reports_a_folder_it_may_not_read(tmp_path, monkeypatch, capsys):
+    from cli import commands
+
+    closed, home = tmp_path / "closed", tmp_path / "home"
+    closed.mkdir()
+    (home / "data").mkdir(parents=True)
+    for name in ("ECOSYSTEM_STEP_UP_FILE", "ECOSYSTEM_REGISTRY_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(commands, "__file__", str(tmp_path / "repo" / "cli" / "commands.py"))
+    monkeypatch.chdir(home)
+    monkeypatch.setenv("ECOSYSTEM_DATA", str(closed))
+    _auth(home / "data" / "step_up_credentials.json").enroll_totp("other")
+    closed.chmod(0)
+    try:
+        assert cmd_totp_recover("other", confirm=True) == 1
+    finally:
+        closed.chmod(0o700)
+    out = capsys.readouterr().out
+    assert str(closed) in out and "--store-path" in out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses the POSIX lock")
+def test_a_stuck_process_cannot_hold_up_freeze(tmp_path, monkeypatch):
+    """Another process keeps the store locked: saving gives up, everything else carries on."""
+    import fcntl
+    import time
+
+    monkeypatch.setenv("ECOSYSTEM_HMAC_SECRET", "e" * 64)
+    for name in (
+        "ECOSYSTEM_REGISTRY_FILE", "ECOSYSTEM_CAPABILITIES_FILE", "ECOSYSTEM_NOTIFICATIONS_DB",
+        "ECOSYSTEM_AI_PROFILE_FILE", "ECOSYSTEM_POLICY_KEY_DIR", "ECOSYSTEM_POLICY_STATE_FILE",
+        "ECOSYSTEM_STEP_UP_FILE", "ECOSYSTEM_APPROVALS_DB",
+    ):
+        monkeypatch.setenv(name, str(tmp_path / name.lower()))
+    monkeypatch.setattr(step_up, "LOCK_WAIT_SECONDS", 2.0)
+    from registry.app import app
+
+    with TestClient(app) as client, open(tmp_path / "ecosystem_step_up_file.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        answers = []
+        enrol = threading.Thread(target=lambda: answers.append(
+            client.post("/auth/step-up/totp/enroll", json={"operator_id": "admin"})
+        ))
+        enrol.start()
+        time.sleep(0.3)
+        started = time.monotonic()
+        assert client.post("/policy/freeze", json={"reason": "test"}).status_code == 200
+        assert client.get("/auth/step-up/status").status_code == 200
+        assert time.monotonic() - started < 1.0
+        assert not answers
+        enrol.join(timeout=10)
+        assert answers[0].status_code == 503
+
+
 def test_a_folder_that_cannot_be_written_is_a_store_error(tmp_path):
     (tmp_path / "file").write_text("")
     with pytest.raises(step_up.StepUpStoreError):

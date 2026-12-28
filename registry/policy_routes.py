@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse
 
 from ecosystem_auth.tokens import sign_request
@@ -496,7 +497,8 @@ async def enroll_totp(
 
     operator_id = str(payload.get("operator_id") or "admin").strip()
     _prove_enrolment(step_up, operator_id, payload, request)
-    return step_up.enroll_totp(operator_id)
+    # Saving can wait for another process. In a thread, the hub keeps answering.
+    return await run_in_threadpool(step_up.enroll_totp, operator_id)
 
 
 @router.post("/auth/step-up/totp/verify")
@@ -603,7 +605,8 @@ async def register_passkey(
                 origin=(request.headers.get("origin") or "").strip().rstrip("/"),
                 rp_id=rp_id,
             )
-        return step_up.register_passkey(
+        return await run_in_threadpool(
+            step_up.register_passkey,
             operator_id,
             cred_id,
             pub_key,
@@ -653,7 +656,8 @@ async def verify_passkey_assertion(
     expected_rp_id = payload.get("rp_id") or (
         _resolve_webauthn_rp_id(request, payload) if has_webauthn else None
     )
-    res = step_up.verify_passkey_assertion_and_issue_token(
+    res = await run_in_threadpool(
+        step_up.verify_passkey_assertion_and_issue_token,
         operator_id=str(payload.get("operator_id") or "admin"),
         credential_id=str(payload.get("credential_id") or ""),
         challenge=str(payload.get("challenge") or ""),

@@ -14,6 +14,7 @@ Security trade-off:
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import json
@@ -66,6 +67,33 @@ class StepUpStoreError(RuntimeError):
     Not a ``ValueError``: callers turn those into "wrong code", and a damaged
     store must never pass for one with no factors in it.
     """
+
+
+# Saving takes milliseconds. A lock held longer than this belongs to a process
+# that has stopped responding, and the caller is told instead of left waiting.
+LOCK_WAIT_SECONDS = 5.0
+
+
+def _lock_file(fd: int) -> None:
+    """Lock ``fd`` for this process, or raise ``OSError`` after ``LOCK_WAIT_SECONDS``."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            if os.name == "nt":  # pragma: no cover - Windows
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK):
+                raise
+            if time.monotonic() >= deadline:
+                raise OSError(errno.EAGAIN, "another process is still using it") from exc
+        time.sleep(0.02)
 
 
 class StepUpAuthenticator:
@@ -130,27 +158,22 @@ class StepUpAuthenticator:
         is a separate file because every save replaces the store itself. Do not
         nest: a second lock on the same file would wait for the first forever.
         """
-        with self._lock:
+        try:
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.store_path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise StepUpStoreError(f"The second-factor store cannot be changed ({exc.strerror})") from exc
+        try:
             try:
-                self.store_path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(self.store_path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+                _lock_file(fd)
             except OSError as exc:
-                raise StepUpStoreError(f"The second-factor store cannot be changed ({exc.strerror})") from exc
-            try:
-                try:
-                    if os.name == "nt":  # pragma: no cover - Windows
-                        import msvcrt
-
-                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # gives up after 10 s
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                except OSError as exc:
-                    raise StepUpStoreError(f"The second-factor store cannot be locked ({exc.strerror})") from exc
+                raise StepUpStoreError(f"The second-factor store cannot be locked ({exc.strerror})") from exc
+            # Taken last: a thread waiting for the file must not hold up the
+            # others, which only need to read.
+            with self._lock:
                 yield
-            finally:
-                os.close(fd)  # also releases the lock
+        finally:
+            os.close(fd)  # also releases the lock
 
     def _save(self, data: dict[str, Any]) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)

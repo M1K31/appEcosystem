@@ -937,7 +937,7 @@ def cmd_doctor(component: str = "gpu") -> int:
 
 
 class _HubStoreUnclear(Exception):
-    """More than one credentials file could be the hub's."""
+    """It cannot be told which credentials file is the hub's."""
 
 
 def _hub_step_up_path() -> Path:
@@ -960,9 +960,20 @@ def _hub_step_up_path() -> Path:
         Path("data"),
         Path(__file__).resolve().parent.parent / "data",
     ]
-    found = {(folder / name).resolve(): folder / name for folder in folders if (folder / name).exists()}
+    found: dict[Path, Path] = {}
+    for folder in folders:
+        path = folder / name
+        try:
+            path.stat()
+            found[path.resolve()] = path
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            # It may be the hub's file, so do not settle for another one.
+            raise _HubStoreUnclear(f"This folder cannot be read ({exc.strerror}):\n  {folder}") from exc
     if len(found) > 1:
-        raise _HubStoreUnclear("\n".join(f"  {path}" for path in found))
+        listed = "\n".join(f"  {path}" for path in found)
+        raise _HubStoreUnclear(f"More than one credentials file could belong to the hub:\n{listed}")
     return next(iter(found.values()), default)
 
 
@@ -987,7 +998,6 @@ def cmd_totp_recover(
     try:
         path = store_path or _hub_step_up_path()
     except _HubStoreUnclear as exc:
-        print("More than one credentials file could belong to the hub:")
         print(exc)
         print("Nothing was changed. Run the command again with --store-path and the file your hub uses.")
         return 1
