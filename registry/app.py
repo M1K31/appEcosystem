@@ -168,8 +168,9 @@ async def lifespan(app: FastAPI):
     except ValueError as exc:
         raise ValueError(f"ECOSYSTEM_VRAM_MONITOR_INTERVAL must be a number, got {raw_vram_interval!r}") from exc
 
-    raw_port = os.environ.get("ECOSYSTEM_PORT")
-    if raw_port is not None:
+    # The hub can't see uvicorn's --port, so the launchers pass it here too.
+    raw_port = os.environ.get("ECOSYSTEM_REGISTRY_PORT") or os.environ.get("ECOSYSTEM_PORT")
+    if raw_port:
         registry_port = int(raw_port)
     else:
         registry_port = 8500

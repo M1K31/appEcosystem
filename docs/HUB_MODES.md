@@ -63,7 +63,7 @@ When multiple hub candidates run on the same local network, role resolution foll
   - `ecosystem start` and `ecosystem install`: `ECOSYSTEM_REGISTRY_HOST`, then `registry.host` in `ecosystem.yaml`. `ECOSYSTEM_MODE` has no effect.
   - `scripts/install-local.sh` and the Windows service: `ECOSYSTEM_REGISTRY_HOST`, then `0.0.0.0` when `ECOSYSTEM_MODE=lan`, otherwise `127.0.0.1`. `registry.host` has no effect.
   - A sidecar started by an app: the host in its registry URL.
-  - Running `uvicorn` by hand: set `ECOSYSTEM_REGISTRY_HOST` to match `--host`, or the hub is not announced.
+  - Running `uvicorn` by hand: set `ECOSYSTEM_REGISTRY_HOST` to match `--host`, or the hub is not announced. If you change `--port`, set `ECOSYSTEM_REGISTRY_PORT` to match, or other devices are sent to the wrong port.
 
   If that address is a host name, the hub announces an address the name resolves to, and stays silent when the name resolves only to loopback or can't be resolved.
 
