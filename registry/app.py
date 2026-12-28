@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
+from importlib import metadata
 from typing import TYPE_CHECKING
 
 from typing import Optional
@@ -521,9 +522,16 @@ async def require_read_auth(
     return await require_registry_auth(request, credentials)
 
 
+def _installed_version() -> str:
+    try:
+        return metadata.version("appecosystem")
+    except metadata.PackageNotFoundError:  # run from a source folder
+        return "unknown"
+
+
 app = FastAPI(
     title="Ecosystem Registry",
-    version="0.3.0",
+    version=_installed_version(),
     description="Service discovery and health monitoring for the app ecosystem",
     lifespan=lifespan,
 )

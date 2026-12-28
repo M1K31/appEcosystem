@@ -134,3 +134,19 @@ def test_declared_version_matches_the_runtime_version(package_dir, init):
             )
             return
     pytest.fail(f"no __version__ found in {init}")
+
+
+def test_the_hub_reports_the_installed_version(monkeypatch):
+    from importlib import metadata
+
+    from registry import app as hub
+
+    assert hub.app.version == hub._installed_version()
+    monkeypatch.setattr(metadata, "version", lambda name: {"appecosystem": "9.8.7"}[name])
+    assert hub._installed_version() == "9.8.7"
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", missing)
+    assert hub._installed_version() == "unknown"
