@@ -187,9 +187,34 @@ class StepUpAuthenticator:
 
     # ---- TOTP Enrollment & Verification -------------------------------------
 
-    def enroll_totp(self, operator_id: str, *, issuer: str = "appEcosystem") -> dict[str, str]:
+    def _may_enrol(self, operator_id: str, proven_by: str | None) -> bool:
+        """Whether whoever passed step-up as ``proven_by`` may add a factor to ``operator_id``.
+
+        Call it while holding the store. An account's own factors guard it; an
+        enrolled colleague may only set up an account that has none. Without
+        proof only the very first factor in the store is allowed.
+        """
+        if any(self.has_enrolled_factors(operator_id).values()):
+            return proven_by == operator_id
+        return proven_by is not None or not self.has_any_enrolled_operator()
+
+    def enroll_totp(
+        self,
+        operator_id: str,
+        *,
+        issuer: str = "appEcosystem",
+        proven_by: str | None = None,
+        require_proof: bool = False,
+    ) -> dict[str, str]:
+        """Give the operator a new TOTP secret, replacing the old one.
+
+        With ``require_proof`` the caller's permission is checked again under
+        the lock, because a factor may have been added since the caller checked.
+        """
         secret = generate_totp_secret()
         with self._exclusive():
+            if require_proof and not self._may_enrol(operator_id, proven_by):
+                raise PermissionError("A second factor is already enrolled; verify with it and start again")
             data = self._load()
             op = data["operators"].setdefault(operator_id, {"passkeys": {}, "device_keys": {}})
             op["totp_secret"] = secret
@@ -471,15 +496,8 @@ class StepUpAuthenticator:
                 ):
                     raise ValueError("Invalid or expired registration challenge")
                 # Checked again here because a factor may have been added since the
-                # challenge was issued. An account's own factors guard it; an
-                # enrolled colleague may only set up an account that has none.
-                proven_by = ch.get("step_up_by")
-                has_own = any(self.has_enrolled_factors(operator_id).values())
-                if has_own:
-                    allowed = proven_by == operator_id
-                else:
-                    allowed = proven_by is not None or not self.has_any_enrolled_operator()
-                if require_proof and not allowed:
+                # challenge was issued.
+                if require_proof and not self._may_enrol(operator_id, ch.get("step_up_by")):
                     raise PermissionError("A second factor is already enrolled; verify with it and start again")
             data = self._load()
             op = data["operators"].setdefault(operator_id, {"passkeys": {}, "device_keys": {}})

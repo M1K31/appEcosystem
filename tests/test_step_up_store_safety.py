@@ -244,6 +244,41 @@ def test_a_stuck_process_cannot_hold_up_freeze(tmp_path, monkeypatch):
         assert answers[0].status_code == 503
 
 
+def test_only_one_of_two_first_enrolments_succeeds(tmp_path, monkeypatch):
+    """Both are allowed while the store is empty; the second must be refused when it saves."""
+    monkeypatch.setenv("ECOSYSTEM_HMAC_SECRET", "e" * 64)
+    for name in (
+        "ECOSYSTEM_REGISTRY_FILE", "ECOSYSTEM_CAPABILITIES_FILE", "ECOSYSTEM_NOTIFICATIONS_DB",
+        "ECOSYSTEM_AI_PROFILE_FILE", "ECOSYSTEM_POLICY_KEY_DIR", "ECOSYSTEM_POLICY_STATE_FILE",
+        "ECOSYSTEM_STEP_UP_FILE", "ECOSYSTEM_APPROVALS_DB",
+    ):
+        monkeypatch.setenv(name, str(tmp_path / name.lower()))
+    from registry.app import app
+
+    with TestClient(app) as client:
+        both_allowed = threading.Barrier(2)
+        real_enrol = app.state.step_up_auth.enroll_totp
+
+        def enrol_together(*args, **kwargs):
+            both_allowed.wait(timeout=5)
+            return real_enrol(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.step_up_auth, "enroll_totp", enrol_together)
+        codes = []
+        threads = [
+            threading.Thread(target=lambda name=name: codes.append(
+                client.post("/auth/step-up/totp/enroll", json={"operator_id": name}).status_code
+            ))
+            for name in ("admin", "intruder")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        assert sorted(codes) == [200, 401]
+        assert len(app.state.step_up_auth.list_operators()) == 1
+
+
 def test_a_folder_that_cannot_be_written_is_a_store_error(tmp_path):
     (tmp_path / "file").write_text("")
     with pytest.raises(step_up.StepUpStoreError):

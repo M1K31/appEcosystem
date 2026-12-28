@@ -496,9 +496,15 @@ async def enroll_totp(
         raise HTTPException(status_code=404, detail="Not Found")
 
     operator_id = str(payload.get("operator_id") or "admin").strip()
-    _prove_enrolment(step_up, operator_id, payload, request)
-    # Saving can wait for another process. In a thread, the hub keeps answering.
-    return await run_in_threadpool(step_up.enroll_totp, operator_id)
+    proven_by = _prove_enrolment(step_up, operator_id, payload, request)
+    try:
+        # Saving can wait for another process. In a thread, the hub keeps
+        # answering, so the proof is checked again when the save happens.
+        return await run_in_threadpool(
+            step_up.enroll_totp, operator_id, proven_by=proven_by, require_proof=True
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
 
 
 @router.post("/auth/step-up/totp/verify")
