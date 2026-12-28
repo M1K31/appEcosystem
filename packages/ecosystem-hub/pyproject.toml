@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "appecosystem-hub"
-version = "0.3.1"
+version = "0.3.2"
 description = "Embedded/sidecar Hub runtime, single-host lock, capability registry, and durable offline outbox for appEcosystem"
 readme = "README.md"
 license = "MIT"
@@ -27,7 +27,7 @@ dependencies = [
     # 0.4.0 is the first client release with ecosystem_client.contracts and .ulid.
     "appecosystem-client>=0.4.0",
     # A command receiver never runs a handler without a policy decision.
-    "appecosystem-policy>=0.3.0",
+    "appecosystem-policy>=0.4.2",  # 0.4.2: enrolling a second factor needs proof
 ]
 
 [project.optional-dependencies]

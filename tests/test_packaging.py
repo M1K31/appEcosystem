@@ -100,10 +100,12 @@ def test_hub_upgrades_bring_the_auth_that_keeps_existing_secrets(path):
     assert tuple(int(p) for p in floor.split(".")) >= (0, 4, 2), floor
 
 
-def test_umbrella_upgrades_bring_the_step_up_fixes():
+@pytest.mark.parametrize("path", ["pyproject.toml", "packages/ecosystem-hub/pyproject.toml"])
+def test_upgrades_bring_the_step_up_fixes(path):
     """The registry imports StepUpStoreError, which appecosystem-policy 0.4.1
-    lacks. pip leaves an installed 0.4.1 alone unless the floor excludes it."""
-    deps = _project(REPO / "pyproject.toml")["dependencies"]
+    lacks, and 0.4.0 let a made-up operator skip step-up. pip leaves an installed
+    older version alone unless the floor excludes it."""
+    deps = _project(REPO / path)["dependencies"]
     floor = next(d for d in deps if d.startswith("appecosystem-policy")).split(">=", 1)[1]
     assert tuple(int(p) for p in floor.split(".")) >= (0, 4, 2), floor
 
