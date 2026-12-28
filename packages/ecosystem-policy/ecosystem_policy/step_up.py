@@ -14,6 +14,7 @@ Security trade-off:
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import json
@@ -22,8 +23,9 @@ import secrets
 import struct
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import quote
 
 from cryptography.exceptions import InvalidSignature
@@ -57,6 +59,41 @@ def compute_totp(secret_b32: str, *, timestamp: float | None = None, period: int
     offset = digest[-1] & 0x0F
     code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10**digits)
     return str(code_int).zfill(digits)
+
+
+class StepUpStoreError(RuntimeError):
+    """The second-factor store exists but cannot be used.
+
+    Not a ``ValueError``: callers turn those into "wrong code", and a damaged
+    store must never pass for one with no factors in it.
+    """
+
+
+# Saving takes milliseconds. A lock held longer than this belongs to a process
+# that has stopped responding, and the caller is told instead of left waiting.
+LOCK_WAIT_SECONDS = 5.0
+
+
+def _lock_file(fd: int) -> None:
+    """Lock ``fd`` for this process, or raise ``OSError`` after ``LOCK_WAIT_SECONDS``."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            if os.name == "nt":  # pragma: no cover - Windows
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK):
+                raise
+            if time.monotonic() >= deadline:
+                raise OSError(errno.EAGAIN, "another process is still using it") from exc
+        time.sleep(0.02)
 
 
 class StepUpAuthenticator:
@@ -94,31 +131,94 @@ class StepUpAuthenticator:
         return get_ecosystem_secret()
 
     def _load(self) -> dict[str, Any]:
-        if not self.store_path.is_file():
-            return {"operators": {}}
+        """Read the store. Only a missing file means that nobody has enrolled yet.
+
+        Anything else unusable is refused: treating it as empty would let the
+        next caller enrol without proof and then overwrite every credential.
+        """
         try:
             data = json.loads(self.store_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("operators"), dict):
-                return data
-        except Exception:
-            pass
-        return {"operators": {}}
+        except FileNotFoundError:
+            return {"operators": {}}
+        except OSError as exc:
+            raise StepUpStoreError(f"The second-factor store cannot be read ({exc.strerror})") from exc
+        except ValueError as exc:
+            raise StepUpStoreError("The second-factor store is damaged") from exc
+        operators = data.get("operators") if isinstance(data, dict) else None
+        if not isinstance(operators, dict) or not all(isinstance(op, dict) for op in operators.values()):
+            raise StepUpStoreError("The second-factor store is damaged")
+        return data
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        """Hold the store for one load, change and save, across processes.
+
+        The hub and ``ecosystem totp-recover`` each rewrite the whole file, so
+        without this one could write back what the other just removed. The lock
+        is a separate file because every save replaces the store itself. Do not
+        nest: a second lock on the same file would wait for the first forever.
+        """
+        try:
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.store_path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise StepUpStoreError(f"The second-factor store cannot be changed ({exc.strerror})") from exc
+        try:
+            try:
+                _lock_file(fd)
+            except OSError as exc:
+                raise StepUpStoreError(f"The second-factor store cannot be locked ({exc.strerror})") from exc
+            # Taken last: a thread waiting for the file must not hold up the
+            # others, which only need to read.
+            with self._lock:
+                yield
+        finally:
+            os.close(fd)  # also releases the lock
 
     def _save(self, data: dict[str, Any]) -> None:
-        self.store_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.store_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.store_path)
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.store_path)
+        except OSError as exc:
+            # Never a bare PermissionError: callers read that as "not allowed to enrol".
+            raise StepUpStoreError(f"The second-factor store cannot be saved ({exc.strerror})") from exc
 
     # ---- TOTP Enrollment & Verification -------------------------------------
 
-    def enroll_totp(self, operator_id: str, *, issuer: str = "appEcosystem") -> dict[str, str]:
+    def _may_enrol(self, operator_id: str, proven_by: str | None) -> bool:
+        """Whether whoever passed step-up as ``proven_by`` may add a factor to ``operator_id``.
+
+        Call it while holding the store. An account's own factors guard it; an
+        enrolled colleague may only set up an account that has none. Without
+        proof only the very first factor in the store is allowed.
+        """
+        if any(self.has_enrolled_factors(operator_id).values()):
+            return proven_by == operator_id
+        return proven_by is not None or not self.has_any_enrolled_operator()
+
+    def enroll_totp(
+        self,
+        operator_id: str,
+        *,
+        issuer: str = "appEcosystem",
+        proven_by: str | None = None,
+        require_proof: bool = False,
+    ) -> dict[str, str]:
+        """Give the operator a new TOTP secret, replacing the old one.
+
+        With ``require_proof`` the caller's permission is checked again under
+        the lock, because a factor may have been added since the caller checked.
+        """
         secret = generate_totp_secret()
-        with self._lock:
+        with self._exclusive():
+            if require_proof and not self._may_enrol(operator_id, proven_by):
+                raise PermissionError("A second factor is already enrolled; verify with it and start again")
             data = self._load()
             op = data["operators"].setdefault(operator_id, {"passkeys": {}, "device_keys": {}})
             op["totp_secret"] = secret
@@ -177,7 +277,7 @@ class StepUpAuthenticator:
         op_id = str(operator_id or "").strip()
         if not op_id:
             return False
-        with self._lock:
+        with self._exclusive():
             data = self._load()
             op = data["operators"].get(op_id)
             if not isinstance(op, dict) or not op.get("totp_secret"):
@@ -388,8 +488,8 @@ class StepUpAuthenticator:
         )
         if not stored_key:
             raise ValueError("A valid public key (PEM, raw Ed25519 b64, or SPKI DER b64url) is required")
-        now = time.time()
-        with self._lock:
+        with self._exclusive():
+            now = time.time()  # after any wait, so a challenge cannot outlive its time
             if registration_challenge is not None or require_proof:
                 ch = self._challenges.pop(registration_challenge, None)
                 if (
@@ -400,15 +500,8 @@ class StepUpAuthenticator:
                 ):
                     raise ValueError("Invalid or expired registration challenge")
                 # Checked again here because a factor may have been added since the
-                # challenge was issued. An account's own factors guard it; an
-                # enrolled colleague may only set up an account that has none.
-                proven_by = ch.get("step_up_by")
-                has_own = any(self.has_enrolled_factors(operator_id).values())
-                if has_own:
-                    allowed = proven_by == operator_id
-                else:
-                    allowed = proven_by is not None or not self.has_any_enrolled_operator()
-                if require_proof and not allowed:
+                # challenge was issued.
+                if require_proof and not self._may_enrol(operator_id, ch.get("step_up_by")):
                     raise PermissionError("A second factor is already enrolled; verify with it and start again")
             data = self._load()
             op = data["operators"].setdefault(operator_id, {"passkeys": {}, "device_keys": {}})
@@ -446,7 +539,7 @@ class StepUpAuthenticator:
 
     def remove_passkey(self, operator_id: str, credential_id: str) -> bool:
         """Remove a single enrolled passkey by credential_id."""
-        with self._lock:
+        with self._exclusive():
             data = self._load()
             op = data["operators"].get(operator_id)
             if not isinstance(op, dict):
@@ -461,7 +554,7 @@ class StepUpAuthenticator:
 
         Returns how many were removed. Keeps the TOTP secret.
         """
-        with self._lock:
+        with self._exclusive():
             data = self._load()
             op = data["operators"].get(str(operator_id or "").strip())
             if not isinstance(op, dict):
@@ -658,7 +751,7 @@ class StepUpAuthenticator:
             return None
 
         if new_sign_count is not None:
-            with self._lock:
+            with self._exclusive():
                 data = self._load()
                 stored = data["operators"].get(operator_id, {}).get("passkeys", {}).get(credential_id)
                 if not isinstance(stored, dict):

@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from typing import Any
 from pathlib import Path
 
 import httpx
@@ -937,6 +938,47 @@ def cmd_doctor(component: str = "gpu") -> int:
     return 1
 
 
+class _HubStoreUnclear(Exception):
+    """It cannot be told which credentials file is the hub's."""
+
+
+def _hub_step_up_path() -> Path:
+    """The credentials file the hub uses, found the way registry/app.py finds it."""
+    explicit = os.environ.get("ECOSYSTEM_STEP_UP_FILE")
+    if explicit:
+        return Path(explicit)
+    name = "step_up_credentials.json"
+    registry_file = os.environ.get("ECOSYSTEM_REGISTRY_FILE")
+    if registry_file:
+        return Path(os.path.dirname(registry_file) or "data") / name
+
+    # The hub may have been started with settings this shell does not have: an
+    # installed hub gets its folder from its service file, and one started by
+    # hand uses ./data. Never guess between two files that both exist.
+    default = _resolve_data_dir() / name
+    folders = [
+        default.parent,
+        Path.home() / ".local" / "share" / "ecosystem" / "data",
+        Path("data"),
+        Path(__file__).resolve().parent.parent / "data",
+    ]
+    found: dict[Path, Path] = {}
+    for folder in folders:
+        path = folder / name
+        try:
+            path.stat()
+            found[path.resolve()] = path
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            # It may be the hub's file, so do not settle for another one.
+            raise _HubStoreUnclear(f"This folder cannot be read ({exc.strerror}):\n  {folder}") from exc
+    if len(found) > 1:
+        listed = "\n".join(f"  {path}" for path in found)
+        raise _HubStoreUnclear(f"More than one credentials file could belong to the hub:\n{listed}")
+    return next(iter(found.values()), default)
+
+
 def cmd_totp_recover(
     operator_id: str | None = None,
     *,
@@ -953,10 +995,27 @@ def cmd_totp_recover(
     Never exposed over HTTP: requires direct shell access to the host running
     the ecosystem hub and holding ``step_up_credentials.json``.
     """
-    from ecosystem_policy.step_up import StepUpAuthenticator
+    from ecosystem_policy.step_up import StepUpAuthenticator, StepUpStoreError
 
-    auth = StepUpAuthenticator(store_path=store_path)
+    try:
+        path = store_path or _hub_step_up_path()
+    except _HubStoreUnclear as exc:
+        print(exc)
+        print("Nothing was changed. Run the command again with --store-path and the file your hub uses.")
+        return 1
+    auth = StepUpAuthenticator(store_path=path)
+    try:
+        return _recover_step_up(auth, operator_id, list_only=list_only, confirm=confirm, passkeys=passkeys)
+    except StepUpStoreError as exc:
+        print(f"{exc}: {auth.store_path}")
+        print("Recovery did not finish. Restore the file from a backup if you have one.")
+        print("To start again without any enrolled factor, move the file away and enroll from the dashboard.")
+        return 1
 
+
+def _recover_step_up(
+    auth: Any, operator_id: str | None, *, list_only: bool, confirm: bool, passkeys: bool
+) -> int:
     if list_only or not operator_id:
         operators = auth.list_operators()
         if not operators:

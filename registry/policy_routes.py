@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse
 
 from ecosystem_auth.tokens import sign_request
@@ -495,8 +496,15 @@ async def enroll_totp(
         raise HTTPException(status_code=404, detail="Not Found")
 
     operator_id = str(payload.get("operator_id") or "admin").strip()
-    _prove_enrolment(step_up, operator_id, payload, request)
-    return step_up.enroll_totp(operator_id)
+    proven_by = _prove_enrolment(step_up, operator_id, payload, request)
+    try:
+        # Saving can wait for another process. In a thread, the hub keeps
+        # answering, so the proof is checked again when the save happens.
+        return await run_in_threadpool(
+            step_up.enroll_totp, operator_id, proven_by=proven_by, require_proof=True
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
 
 
 @router.post("/auth/step-up/totp/verify")
@@ -603,7 +611,8 @@ async def register_passkey(
                 origin=(request.headers.get("origin") or "").strip().rstrip("/"),
                 rp_id=rp_id,
             )
-        return step_up.register_passkey(
+        return await run_in_threadpool(
+            step_up.register_passkey,
             operator_id,
             cred_id,
             pub_key,
@@ -653,7 +662,8 @@ async def verify_passkey_assertion(
     expected_rp_id = payload.get("rp_id") or (
         _resolve_webauthn_rp_id(request, payload) if has_webauthn else None
     )
-    res = step_up.verify_passkey_assertion_and_issue_token(
+    res = await run_in_threadpool(
+        step_up.verify_passkey_assertion_and_issue_token,
         operator_id=str(payload.get("operator_id") or "admin"),
         credential_id=str(payload.get("credential_id") or ""),
         challenge=str(payload.get("challenge") or ""),
