@@ -176,14 +176,18 @@ class StepUpAuthenticator:
             os.close(fd)  # also releases the lock
 
     def _save(self, data: dict[str, Any]) -> None:
-        self.store_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.store_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.store_path)
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.store_path)
+        except OSError as exc:
+            # Never a bare PermissionError: callers read that as "not allowed to enrol".
+            raise StepUpStoreError(f"The second-factor store cannot be saved ({exc.strerror})") from exc
 
     # ---- TOTP Enrollment & Verification -------------------------------------
 
@@ -484,8 +488,8 @@ class StepUpAuthenticator:
         )
         if not stored_key:
             raise ValueError("A valid public key (PEM, raw Ed25519 b64, or SPKI DER b64url) is required")
-        now = time.time()
         with self._exclusive():
+            now = time.time()  # after any wait, so a challenge cannot outlive its time
             if registration_challenge is not None or require_proof:
                 ch = self._challenges.pop(registration_challenge, None)
                 if (

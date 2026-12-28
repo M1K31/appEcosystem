@@ -244,6 +244,38 @@ def test_a_stuck_process_cannot_hold_up_freeze(tmp_path, monkeypatch):
         assert answers[0].status_code == 503
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions")
+def test_a_save_that_is_refused_is_a_store_error(tmp_path):
+    folder = tmp_path / "store"
+    auth = _auth(folder / "store.json")
+    auth.enroll_totp("admin")
+    folder.chmod(0o500)  # the lock file can still be opened, a new file cannot be made
+    try:
+        with pytest.raises(step_up.StepUpStoreError):
+            auth.enroll_totp("admin", proven_by="admin", require_proof=True)
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses the POSIX lock")
+def test_a_challenge_can_expire_while_waiting_for_the_lock(tmp_path):
+    import fcntl
+    import time
+
+    path = tmp_path / "store.json"
+    auth = _auth(path)
+    challenge = auth.create_passkey_registration_options("admin", rp_id="localhost")["challenge"]
+    auth._challenges[challenge]["expires_at"] = time.time() + 0.3
+    held = open(path.with_suffix(".lock"), "w")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    threading.Timer(0.8, held.close).start()
+    with pytest.raises(ValueError, match="expired"):
+        auth.register_passkey(
+            "admin", "key", "cmF3", algorithm="ED25519", registration_challenge=challenge, require_proof=True
+        )
+    assert not auth.has_any_enrolled_operator()
+
+
 def test_only_one_of_two_first_enrolments_succeeds(tmp_path, monkeypatch):
     """Both are allowed while the store is empty; the second must be refused when it saves."""
     monkeypatch.setenv("ECOSYSTEM_HMAC_SECRET", "e" * 64)
