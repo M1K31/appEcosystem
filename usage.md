@@ -342,7 +342,7 @@ ecosystem totp-recover admin --yes
 ecosystem totp-recover admin --passkeys --yes
 ```
 
-The command works on the hub's own file (`~/.local/share/ecosystem/data/step_up_credentials.json` on an installed hub) and prints its path. Apps such as AegisSIEM keep their own; reach those with `--store-path`.
+The command works on the hub's own file (`~/.local/share/ecosystem/data/step_up_credentials.json` on an installed hub) and prints its path. If it finds more than one file that could be the hub's, it lists them, changes nothing and asks for `--store-path`. Apps such as AegisSIEM keep their own; reach those with `--store-path`.
 
 Recovery resets one operator. If other operators are enrolled (`--list` shows them), one of them can verify and enrol you again. If nobody can, repeat the command for each operator listed.
 

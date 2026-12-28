@@ -936,18 +936,34 @@ def cmd_doctor(component: str = "gpu") -> int:
     return 1
 
 
+class _HubStoreUnclear(Exception):
+    """More than one credentials file could be the hub's."""
+
+
 def _hub_step_up_path() -> Path:
     """The credentials file the hub uses, found the way registry/app.py finds it."""
     explicit = os.environ.get("ECOSYSTEM_STEP_UP_FILE")
     if explicit:
         return Path(explicit)
+    name = "step_up_credentials.json"
     registry_file = os.environ.get("ECOSYSTEM_REGISTRY_FILE")
     if registry_file:
-        data_dir = Path(os.path.dirname(registry_file) or "data")
-    else:
-        # The installed hub gets its paths from its service file, not this shell.
-        data_dir = _resolve_data_dir()
-    return data_dir / "step_up_credentials.json"
+        return Path(os.path.dirname(registry_file) or "data") / name
+
+    # The hub may have been started with settings this shell does not have: an
+    # installed hub gets its folder from its service file, and one started by
+    # hand uses ./data. Never guess between two files that both exist.
+    default = _resolve_data_dir() / name
+    folders = [
+        default.parent,
+        Path.home() / ".local" / "share" / "ecosystem" / "data",
+        Path("data"),
+        Path(__file__).resolve().parent.parent / "data",
+    ]
+    found = {(folder / name).resolve(): folder / name for folder in folders if (folder / name).exists()}
+    if len(found) > 1:
+        raise _HubStoreUnclear("\n".join(f"  {path}" for path in found))
+    return next(iter(found.values()), default)
 
 
 def cmd_totp_recover(
@@ -968,7 +984,14 @@ def cmd_totp_recover(
     """
     from ecosystem_policy.step_up import StepUpAuthenticator, StepUpStoreError
 
-    auth = StepUpAuthenticator(store_path=store_path or _hub_step_up_path())
+    try:
+        path = store_path or _hub_step_up_path()
+    except _HubStoreUnclear as exc:
+        print("More than one credentials file could belong to the hub:")
+        print(exc)
+        print("Nothing was changed. Run the command again with --store-path and the file your hub uses.")
+        return 1
+    auth = StepUpAuthenticator(store_path=path)
     try:
         return _recover_step_up(auth, operator_id, list_only=list_only, confirm=confirm, passkeys=passkeys)
     except StepUpStoreError as exc:

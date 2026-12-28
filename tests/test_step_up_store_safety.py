@@ -136,8 +136,13 @@ def test_recovery_opens_the_file_the_hub_uses(tmp_path, monkeypatch, capsys):
 
     data = tmp_path / "data"
     data.mkdir()
+    (tmp_path / "home").mkdir()
     for name in ("ECOSYSTEM_STEP_UP_FILE", "ECOSYSTEM_REGISTRY_FILE", "ECOSYSTEM_POLICY_KEY_DIR"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr(commands, "__file__", str(tmp_path / "repo" / "cli" / "commands.py"))
+    monkeypatch.chdir(tmp_path / "home")
     monkeypatch.setenv("ECOSYSTEM_POLICY_KEY_DIR", str(tmp_path / "elsewhere"))
     monkeypatch.setenv("ECOSYSTEM_DATA", str(data))
     _, hub, _ = _create_policy_and_approvals(str(data), None, None)
@@ -152,6 +157,35 @@ def test_recovery_opens_the_file_the_hub_uses(tmp_path, monkeypatch, capsys):
     assert str(commands._hub_step_up_path()) == os.path.join("data", "step_up_credentials.json")
     monkeypatch.setenv("ECOSYSTEM_STEP_UP_FILE", str(tmp_path / "exact.json"))
     assert commands._hub_step_up_path() == tmp_path / "exact.json"
+
+
+def test_recovery_finds_a_hub_started_by_hand_and_never_guesses(tmp_path, monkeypatch, capsys):
+    """A hub started by hand uses ./data and does not read ECOSYSTEM_DATA."""
+    from cli import commands
+
+    repo, chosen = tmp_path / "repo", tmp_path / "chosen"
+    for folder in (repo / "data", chosen, tmp_path / "home"):
+        folder.mkdir(parents=True)
+    for name in ("ECOSYSTEM_STEP_UP_FILE", "ECOSYSTEM_REGISTRY_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr(commands, "__file__", str(repo / "cli" / "commands.py"))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("ECOSYSTEM_DATA", str(chosen))
+
+    _auth(repo / "data" / "step_up_credentials.json").enroll_totp("by-hand")
+    assert cmd_totp_recover(list_only=True) == 0
+    assert "by-hand" in capsys.readouterr().out
+
+    other = _auth(chosen / "step_up_credentials.json")
+    other.enroll_totp("installed")
+    before = [f.read_bytes() for f in (repo / "data" / "step_up_credentials.json", other.store_path)]
+    assert cmd_totp_recover("installed", confirm=True) == 1
+    out = capsys.readouterr().out
+    assert "--store-path" in out and str(chosen) in out and str(repo / "data") in out
+    assert before == [f.read_bytes() for f in (repo / "data" / "step_up_credentials.json", other.store_path)]
+    assert cmd_totp_recover("installed", confirm=True, store_path=str(other.store_path)) == 0
 
 
 def test_a_folder_that_cannot_be_written_is_a_store_error(tmp_path):
