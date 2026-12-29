@@ -85,14 +85,67 @@ def test_the_hub_refuses_enrolment_but_can_still_freeze(tmp_path, monkeypatch):
     assert store.read_bytes() == b"{"
 
 
-def test_recovery_explains_a_damaged_store(tmp_path, capsys):
+@pytest.mark.parametrize("content", DAMAGED.values(), ids=DAMAGED)
+def test_recovery_explains_a_damaged_store(tmp_path, capsys, content):
     path = tmp_path / "store.json"
-    path.write_bytes(b"{")
-    assert cmd_totp_recover(list_only=True, store_path=str(path)) == 1
-    assert cmd_totp_recover("admin", confirm=True, passkeys=True, store_path=str(path)) == 1
+    path.write_bytes(content)
+    for options in ({"list_only": True}, {"operator_id": "admin", "confirm": True, "passkeys": True}):
+        assert cmd_totp_recover(store_path=str(path), **options) == 1
+        out = capsys.readouterr().out
+        assert str(path) in out and "backup" in out and "move the file away" in out
+    assert path.read_bytes() == content
+
+
+def _assert_recovery_keeps_the_file(path, capsys, reason, **options):
+    """The enrolled factors may be fine: never suggest giving them up."""
+    before = path.read_bytes()
+    capsys.readouterr()
+    assert cmd_totp_recover(store_path=str(path), **options) == 1
     out = capsys.readouterr().out
-    assert str(path) in out and "backup" in out
-    assert path.read_bytes() == b"{"
+    assert str(path) in out and reason in out and "again" in out
+    assert "away" not in out and "backup" not in out
+    assert path.read_bytes() == before
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permissions")
+def test_recovery_keeps_an_unreadable_store(tmp_path, capsys):
+    path = tmp_path / "store.json"
+    _auth(path).enroll_totp("admin")
+    before = path.read_bytes()
+    path.chmod(0)
+    try:
+        assert cmd_totp_recover(list_only=True, store_path=str(path)) == 1
+    finally:
+        path.chmod(0o600)
+    out = capsys.readouterr().out
+    assert str(path) in out and "cannot be read" in out and "again" in out
+    assert "away" not in out and "backup" not in out
+    assert path.read_bytes() == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="patches the POSIX lock")
+def test_recovery_keeps_a_store_it_cannot_lock(tmp_path, capsys, monkeypatch):
+    import fcntl
+
+    path = tmp_path / "store.json"
+    _auth(path).enroll_totp("admin")
+
+    def refuse(*_args):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(fcntl, "flock", refuse)
+    _assert_recovery_keeps_the_file(path, capsys, "cannot be locked", operator_id="admin", confirm=True)
+
+
+def test_recovery_keeps_a_store_it_cannot_save(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "store.json"
+    _auth(path).enroll_totp("admin")
+
+    def refuse(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(step_up.os, "replace", refuse)
+    _assert_recovery_keeps_the_file(path, capsys, "cannot be saved", operator_id="admin", confirm=True)
 
 
 def test_a_save_in_one_process_waits_for_another(tmp_path, monkeypatch):

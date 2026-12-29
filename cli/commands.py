@@ -1008,8 +1008,15 @@ def cmd_totp_recover(
         return _recover_step_up(auth, operator_id, list_only=list_only, confirm=confirm, passkeys=passkeys)
     except StepUpStoreError as exc:
         print(f"{exc}: {auth.store_path}")
-        print("Recovery did not finish. Restore the file from a backup if you have one.")
-        print("To start again without any enrolled factor, move the file away and enroll from the dashboard.")
+        print("Recovery did not finish.")
+        # The same error covers a file that is only locked, unreadable or cannot
+        # be saved. Moving that one away would give up factors that still work.
+        if "damaged" in str(exc):
+            print("Restore the file from a backup if you have one.")
+            print("To start again without any enrolled factor, move the file away and enroll from the dashboard.")
+        else:
+            print("The enrolled factors may be fine, so leave the file where it is.")
+            print("Fix the cause shown above, then run the command again.")
         return 1
 
 
