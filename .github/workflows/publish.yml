@@ -14,6 +14,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build distributions
@@ -29,7 +32,11 @@ jobs:
         # Fails the release before anything is uploaded if a required field was
         # dropped or a distribution name drifted from its PyPI project.
         run: |
-          python -m pip install --upgrade pip pytest
+          python -m pip install --upgrade pip
+          # The same packages as the test job in ci.yml: the tests load the Hub.
+          pip install -e auth/python -e packages/ecosystem-ai -e packages/ecosystem-client \
+            -e packages/ecosystem-policy -e packages/ecosystem-hub -e packages/ecosystem-compute \
+            -e packages/ecosystem-voice -e ".[dev]"
           python -m pytest tests/test_packaging.py -v
 
       - name: Build, check and install every package
