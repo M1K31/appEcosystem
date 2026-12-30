@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 # — PEP 503 normalizes that to `appecosystem`, which is NOT the same project as
 # `app-ecosystem`, so the old name would have published somewhere else entirely.
 name = "appecosystem"
-version = "0.7.1"
+version = "0.7.2"
 description = "Service registry, event bus and coordination layer for the appEcosystem service mesh"
 readme = "README.md"
 license = "MIT"
