@@ -17,6 +17,7 @@ COPY pyproject.toml ./
 COPY auth ./auth
 COPY packages ./packages
 COPY registry ./registry
+COPY agents ./agents
 COPY events ./events
 COPY llm ./llm
 COPY ecosystem_client ./ecosystem_client
