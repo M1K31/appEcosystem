@@ -468,6 +468,21 @@ class CommandDispatcher:
             updated = self.store.get(command_id) or record
         return self.public_view(updated)
 
+    def mark_revert_delivered(self, approval: dict[str, Any]) -> None:
+        """A revert that had failed has now reached the provider; say so if the record says it failed."""
+        record = self.store.get_by_approval(approval["approval_id"])
+        repeats = [
+            e["event"]
+            for e in (record or {}).get("events") or []
+            if e["event"] in ("revert_repeated", "revert_repeat_failed")
+        ]
+        if repeats and repeats[-1] == "revert_repeat_failed":
+            self.store.update(
+                record["command_id"],
+                event="revert_repeated",
+                detail={"approval_id": approval["approval_id"], "outcome": approval["status"]},
+            )
+
     def reconcile_closed_approvals(self) -> int:
         """Close commands still waiting on an approval that was denied or expired unobserved.
 
@@ -572,7 +587,9 @@ class CommandDispatcher:
         sent = [e for e in events if e.get("event") == "forwarded"]
         if not sent:
             return True
-        if len(sent) > 1 or record.get("outcome_unknown"):
+        # Reopening clears the flag, but the earlier attempt may still have run.
+        reopened = any(e.get("event") == "reopened_unknown_outcome" for e in events)
+        if len(sent) > 1 or reopened or record.get("outcome_unknown"):
             return False
         if record["status"] in ("denied", "provider_unavailable"):
             return True
@@ -604,10 +621,10 @@ class CommandDispatcher:
                 )
             return record
         if approval.get("status") in ("denied", "expired"):
-            await self._approvals.repeat_revert(approval)
+            delivered = await self._approvals.repeat_revert(approval)
             return self.store.update(
                 record["command_id"],
-                event="revert_repeated",
+                event="revert_repeated" if delivered else "revert_repeat_failed",
                 detail={"approval_id": approval_id, "outcome": approval["status"]},
             )
         return record

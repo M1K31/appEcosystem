@@ -42,12 +42,13 @@ class EventBus:
         """Close the persistent HTTP connection pool."""
         await self._client.aclose()
 
-    async def publish(self, event: EventEnvelope) -> dict:
+    async def publish(self, event: EventEnvelope, *, only: set[str] | None = None) -> dict:
         """
         Publish an event to all subscribed services.
 
         Signs the event payload and delivers via HTTP POST to each
-        subscriber's webhook_url. Returns delivery results.
+        subscriber's webhook_url. Returns delivery results, with the names of the
+        subscribers it did not reach. `only` limits delivery to those subscribers.
         """
         # Sign the event
         from ecosystem_auth.tokens import sign_payload
@@ -57,20 +58,21 @@ class EventBus:
         # Find subscribers
         if not self.registry:
             logger.warning("No registry attached - cannot deliver events")
-            return {"delivered": 0, "failed": 0, "subscribers": []}
+            return {"delivered": 0, "failed": 0, "subscribers": [], "failed_subscribers": []}
 
         subscribers = self.registry.get_subscribers(event.type)
+        if only is not None:
+            subscribers = [s for s in subscribers if s.name in only]
         if not subscribers:
             logger.debug(f"No subscribers for event type: {event.type}")
-            return {"delivered": 0, "failed": 0, "subscribers": []}
+            return {"delivered": 0, "failed": 0, "subscribers": [], "failed_subscribers": []}
 
         # Fan out delivery
-        tasks = [
-            self._deliver(event, sub.webhook_url, sub.name)
-            for sub in subscribers
-            if sub.webhook_url
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        reachable = [sub for sub in subscribers if sub.webhook_url]
+        results = await asyncio.gather(
+            *(self._deliver(event, sub.webhook_url, sub.name) for sub in reachable),
+            return_exceptions=True,
+        )
 
         delivered = sum(1 for r in results if r is True)
         failed = len(results) - delivered
@@ -86,6 +88,7 @@ class EventBus:
             "delivered": delivered,
             "failed": failed,
             "subscribers": [s.name for s in subscribers],
+            "failed_subscribers": [s.name for s, r in zip(reachable, results) if r is not True],
         }
 
     @staticmethod
