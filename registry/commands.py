@@ -42,6 +42,8 @@ PROVIDER_STATUSES = frozenset({"completed", "accepted", "failed", "denied"})
 DEFAULT_COMMAND_PATH = "/ecosystem/commands"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 MAX_ENVELOPE_TTL_SECONDS = 300.0
+# A receiver answers these before it runs anything: not authentic, or not addressed to it.
+NOT_RUN_HTTP_STATUSES = frozenset({401, 404})
 
 
 def _actor_key(actor: dict[str, Any]) -> tuple:
@@ -466,6 +468,21 @@ class CommandDispatcher:
             updated = self.store.get(command_id) or record
         return self.public_view(updated)
 
+    def mark_revert_delivered(self, approval: dict[str, Any]) -> None:
+        """A revert that had failed has now reached the provider; say so if the record says it failed."""
+        record = self.store.get_by_approval(approval["approval_id"])
+        repeats = [
+            e["event"]
+            for e in (record or {}).get("events") or []
+            if e["event"] in ("revert_repeated", "revert_repeat_failed")
+        ]
+        if repeats and repeats[-1] == "revert_repeat_failed":
+            self.store.update(
+                record["command_id"],
+                event="revert_repeated",
+                detail={"approval_id": approval["approval_id"], "outcome": approval["status"]},
+            )
+
     def reconcile_closed_approvals(self) -> int:
         """Close commands still waiting on an approval that was denied or expired unobserved.
 
@@ -537,11 +554,11 @@ class CommandDispatcher:
             # Someone else is already sending it.
             return self.store.get(command_id) or record
         try:
-            return await self._forward_claimed(record, authorization_ref)
+            final = await self._forward_claimed(record, authorization_ref)
         except Exception as exc:
             # Never leave a claimed command in `dispatching`: it may or may not have been sent.
             logger.exception("Forwarding %s failed unexpectedly", command_id)
-            return self.store.update(
+            final = self.store.update(
                 command_id,
                 status="failed",
                 error="the hub could not complete sending the command",
@@ -549,6 +566,68 @@ class CommandDispatcher:
                 event="forward_error",
                 detail={"error": type(exc).__name__},
             )
+        try:
+            return await self._settle_provisional(final)
+        except Exception:
+            # The answer stands whatever happens to its approval.
+            logger.exception("Could not settle the approval of %s", command_id)
+            return self.store.get(command_id) or final
+
+    def _approval_of(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        """The approval of this command as it is now, or None."""
+        lookup = getattr(self._approvals, "get", None)
+        approval_id = record.get("approval_id")
+        approval = lookup(approval_id) if (approval_id and callable(lookup)) else None
+        return approval if isinstance(approval, dict) else None
+
+    @staticmethod
+    def _never_ran(record: dict[str, Any]) -> bool:
+        """Whether the provider certainly did not run the command, in this attempt or an earlier one."""
+        events = record.get("events") or []
+        sent = [e for e in events if e.get("event") == "forwarded"]
+        if not sent:
+            return True
+        # Reopening clears the flag, but the earlier attempt may still have run.
+        reopened = any(e.get("event") == "reopened_unknown_outcome" for e in events)
+        if len(sent) > 1 or reopened or record.get("outcome_unknown"):
+            return False
+        if record["status"] in ("denied", "provider_unavailable"):
+            return True
+        # Any other failure may come from a handler that had already changed something.
+        return any(
+            e.get("event") == "provider_answered" and (e.get("detail") or {}).get("http_status") in NOT_RUN_HTTP_STATUSES
+            for e in events
+        )
+
+    async def _settle_provisional(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Bring the approval of a provisional containment in line with what the provider answered.
+
+        A containment that never ran needs no answer and no revert, so its approval
+        is withdrawn. One whose approval was denied or expired while the provider was
+        still running it gets its revert again: the first may have arrived too early.
+        """
+        if (record.get("provider_app"), record.get("capability")) in self._local_handlers:
+            return record
+        approval = self._approval_of(record)
+        if approval is None or not approval.get("async_containment"):
+            return record
+        approval_id = approval["approval_id"]
+        if self._never_ran(record):
+            if approval.get("status") == "pending" and self._approvals.withdraw(
+                approval_id, note=f"The command did not run: {record.get('error') or record['status']}"
+            ):
+                return self.store.update(
+                    record["command_id"], event="approval_withdrawn", detail={"approval_id": approval_id}
+                )
+            return record
+        if approval.get("status") in ("denied", "expired"):
+            delivered = await self._approvals.repeat_revert(approval)
+            return self.store.update(
+                record["command_id"],
+                event="revert_repeated" if delivered else "revert_repeat_failed",
+                detail={"approval_id": approval_id, "outcome": approval["status"]},
+            )
+        return record
 
     async def _forward_claimed(self, record: dict[str, Any], authorization_ref: str | None) -> dict[str, Any]:
         command_id = record["command_id"]
@@ -628,10 +707,22 @@ class CommandDispatcher:
             path = DEFAULT_COMMAND_PATH
         url = f"{service.base_url.rstrip('/')}{path}"
         headers = sign_request("POST", url, secret, body=envelope)
-        self.store.update(command_id, event="forwarded", detail={"provider": provider_app, "url": url})
 
         try:
             async with self._client_factory() as client:
+                # Last look before the command leaves: opening the client gave a denial,
+                # or an expiry, time to arrive. Nothing may be awaited between here and the send.
+                approval = self._approval_of(record) if authorization_ref else None
+                if approval is not None and approval.get("status") not in ("pending", "approved"):
+                    return self.store.update(
+                        command_id,
+                        status="denied",
+                        error=f"approval {approval.get('status')} before the command was sent",
+                        event="denied",
+                        detail={"approval_id": approval["approval_id"]},
+                    )
+                # Without the provider's address: whoever may read the command has no use for it.
+                self.store.update(command_id, event="forwarded", detail={"provider": provider_app})
                 resp = await client.post(
                     url,
                     json=envelope,

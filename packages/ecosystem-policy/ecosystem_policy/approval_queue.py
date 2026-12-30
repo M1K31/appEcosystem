@@ -29,7 +29,10 @@ class LocalApprovalQueue:
     """Durable SQLite WAL approval store usable in the Hub (`registry/approvals.py`) and standalone apps.
 
     Lifecycle:
-      `pending -> approved | denied | expired`
+      `pending -> approved | denied | expired | withdrawn`
+
+      `withdrawn` is set by the service itself when the action turned out not to
+      have happened. It is nobody's decision, and nothing is reverted.
 
     Containment Revert Invariant:
       When an approval has `on_deny == 'revert'` (such as async `contain` blocks/quarantines),
@@ -311,6 +314,20 @@ class LocalApprovalQueue:
             except Exception as exc:
                 logger.error("Containment revert callback failed on deny for %s: %r", updated["approval_id"], exc)
         return updated
+
+    def withdraw(self, approval_id: str, *, note: str = "", now: float | None = None) -> bool:
+        """Close a pending approval without a decision or a revert. False when it was no longer pending."""
+        ts = time.time() if now is None else now
+        with self._lock, self._connect() as conn:
+            changed = conn.execute(
+                """
+                UPDATE unified_approvals
+                SET status = 'withdrawn', resolved_at = ?, resolution_note = ?
+                WHERE approval_id = ? AND status = 'pending'
+                """,
+                (ts, note, approval_id),
+            ).rowcount
+        return changed == 1
 
     def expire_due(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """Expire pending approvals past `expires_at` and execute containment revert plans."""

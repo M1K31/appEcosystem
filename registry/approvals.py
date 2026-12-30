@@ -9,6 +9,8 @@ from typing import Any
 
 from ecosystem_client.contracts import build_notification_envelope
 
+from .revert_outbox import RevertOutbox
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,7 +47,10 @@ class ApprovalService:
             step_up=step_up,
             revert_callback=self._on_containment_revert,
         )
+        self._outbox = RevertOutbox(self.queue.db_path)
+        self._sending: set[str] = set()
         self._task: asyncio.Task[None] | None = None
+        self._retry_task: asyncio.Task[None] | None = None
         self._running = False
         # Called with each approval record that expires, so whatever was waiting
         # on it (a stored command) learns that it will not run.
@@ -53,10 +58,14 @@ class ApprovalService:
         # Resolves an approval_id to (command_id, provider) so a revert broadcast
         # names the command and the provider that ran it; None for a plain approval.
         self.command_lookup: Any = None
+        # Called with the approval record when a revert that had failed is delivered.
+        self.on_revert_delivered: Any = None
 
     def _on_containment_revert(self, approval_record: dict[str, Any]) -> None:
         """Record revert execution and schedule peer notification on the running event loop."""
         self._reverted_events.append(dict(approval_record))
+        # Kept first, so a revert is not lost when there is no loop or the hub stops now.
+        self._outbox.add(approval_record["approval_id"])
         try:
             loop = asyncio.get_running_loop()
             if loop.is_running():
@@ -77,26 +86,79 @@ class ApprovalService:
                 logger.debug("command_lookup failed for %s: %r", approval_id, exc)
         return {"command_id": None, "provider": None}
 
-    async def _broadcast_revert(self, approval_record: dict[str, Any]) -> None:
-        if self.event_bus is not None:
-            try:
-                from events.schemas import EventEnvelope
+    async def repeat_revert(self, approval_record: dict[str, Any]) -> bool:
+        """Publish the revert once more, for a containment that was still running at the first one.
 
-                await self.event_bus.publish(
-                    EventEnvelope(
-                        type="containment.reverted",
-                        source="registry",
-                        data={
-                            "approval_id": approval_record["approval_id"],
-                            "requester_service": approval_record["requester_service"],
-                            "revert_plan": approval_record.get("revert_plan"),
-                            "status": approval_record["status"],
-                            **self._command_fields(approval_record["approval_id"]),
-                        },
-                    )
-                )
-            except Exception as exc:
-                logger.debug("Failed publishing containment.reverted event: %r", exc)
+        Providers treat a second revert as nothing left to do. People are not notified again.
+        False when it did not reach the provider; the sweeper then retries it.
+        """
+        return await self._publish_revert(approval_record)
+
+    async def _publish_revert(self, approval_record: dict[str, Any]) -> bool:
+        """Send a revert, keeping it for the sweeper until it has reached the provider."""
+        approval_id = approval_record["approval_id"]
+        token = self._outbox.add(approval_id)
+        return await self._send_revert(approval_record, token)
+
+    async def _send_revert(self, approval_record: dict[str, Any], token: str, *, retry: bool = False) -> bool:
+        if self.event_bus is None:
+            return False
+        approval_id = approval_record["approval_id"]
+        fields = self._command_fields(approval_id)
+        # Whoever holds the containment has to hear of it: the command's provider,
+        # or the app that asked for the approval when there is no command.
+        holder = fields["provider"] or approval_record["requester_service"]
+        self._sending.add(approval_id)
+        try:
+            from events.schemas import EventEnvelope
+
+            event = EventEnvelope(
+                type="containment.reverted",
+                source="registry",
+                data={
+                    "approval_id": approval_id,
+                    "requester_service": approval_record["requester_service"],
+                    "revert_plan": approval_record.get("revert_plan"),
+                    "status": approval_record["status"],
+                    **fields,
+                },
+            )
+            if retry:
+                outcome = await self.event_bus.publish(event, only={holder})
+            else:
+                outcome = await self.event_bus.publish(event)
+        except Exception as exc:
+            logger.warning("Failed publishing containment.reverted event: %r", exc)
+            return False
+        finally:
+            self._sending.discard(approval_id)
+        outcome = outcome or {}
+        if holder not in outcome.get("subscribers", [holder]):
+            # Nobody to deliver to is not a delivery; wait until it is back.
+            return False
+        if holder in outcome.get("failed_subscribers", ()):
+            logger.warning("%s did not receive the revert of approval %s; it will be retried", holder, approval_id)
+            return False
+        self._outbox.done(approval_id, token)
+        return True
+
+    async def retry_reverts(self) -> None:
+        """Send again every revert that has not reached its provider yet."""
+        for approval_id, token in self._outbox.waiting():
+            if approval_id in self._sending:
+                continue
+            record = self.queue.get(approval_id)
+            if record is None:
+                self._outbox.done(approval_id, token)
+                continue
+            if await self._send_revert(record, token, retry=True) and self.on_revert_delivered is not None:
+                try:
+                    self.on_revert_delivered(record)
+                except Exception as exc:
+                    logger.warning("Revert delivery listener failed for %s: %r", approval_id, exc)
+
+    async def _broadcast_revert(self, approval_record: dict[str, Any]) -> None:
+        await self._publish_revert(approval_record)
 
         if self.notification_router is not None:
             try:
@@ -121,13 +183,14 @@ class ApprovalService:
 
     async def stop(self) -> None:
         self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        for task in (self._task, self._retry_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._task = self._retry_task = None
 
     async def _sweep_loop(self) -> None:
         while self._running:
@@ -136,6 +199,15 @@ class ApprovalService:
             except Exception as exc:
                 logger.debug("ApprovalService sweep error: %r", exc)
             await asyncio.sleep(self._sweep_interval)
+            # On its own task: a provider that does not answer must not hold up expiry.
+            if self._retry_task is None or self._retry_task.done():
+                self._retry_task = asyncio.create_task(self._retry_quietly())
+
+    async def _retry_quietly(self) -> None:
+        try:
+            await self.retry_reverts()
+        except Exception:
+            logger.exception("Retrying undelivered reverts failed")
 
     async def create_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         rec = self.queue.request_approval(
@@ -227,6 +299,11 @@ class ApprovalService:
             step_up_token=step_up_token,
             note=note,
         )
+
+    def withdraw(self, approval_id: str, *, note: str = "") -> bool:
+        """Close a pending approval that nobody needs to answer: what it was for did not happen."""
+        self.expire_due()
+        return self.queue.withdraw(approval_id, note=note)
 
     @property
     def reverted_events(self) -> list[dict[str, Any]]:

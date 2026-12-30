@@ -283,6 +283,8 @@ async def lifespan(app: FastAPI):
     # A command waiting on an approval that expires will not run; say so on its record.
     approval_service.on_expired = lambda rec: command_dispatcher.mark_approval_closed(rec, outcome="expired")
 
+    approval_service.on_revert_delivered = command_dispatcher.mark_revert_delivered
+
     def _command_for_approval(approval_id):
         record = command_store.get_by_approval(approval_id)
         return (record["command_id"], record.get("provider_app")) if record else None

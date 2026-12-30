@@ -1,6 +1,7 @@
 """An approval granted in a dashboard executes the stored command, after re-evaluation."""
 from __future__ import annotations
 
+import asyncio
 import time
 
 import httpx
@@ -416,3 +417,371 @@ def test_hub_wires_command_lookup_from_the_command_store(hub):
     assert doc["status"] == "completed" and doc["approval_id"]
     assert hub.state.approval_service.command_lookup(doc["approval_id"]) == (doc["command_id"], "aegissiem")
     assert hub.state.approval_service.command_lookup("no-such-approval") is None
+
+
+# ---- provisional containment whose approval closes, or that never runs --------
+
+BLOCK = "containment.block_ip"
+BLOCK_TARGET = {"scope": "local", "identifier": "203.0.113.9"}
+
+
+def _reverts(hub, monkeypatch):
+    """The containment.reverted events the hub publishes from now on."""
+    seen = []
+    publish = hub.state.approval_service.event_bus.publish
+
+    async def record(envelope):
+        if envelope.type == "containment.reverted":
+            seen.append(envelope.data)
+        return await publish(envelope)
+
+    monkeypatch.setattr(hub.state.approval_service.event_bus, "publish", record)
+    return seen
+
+
+def _listens_for_reverts(hub, monkeypatch, name):
+    """Subscribe the provider to reverts, as a real one is, and accept what it is sent."""
+    service = hub.state.registry.get(name)
+    service.webhook_url, service.subscriptions = f"http://{name}.test/webhook", ["containment.reverted"]
+
+    async def deliver(event, url, subscriber):
+        return True
+
+    monkeypatch.setattr(hub.state.approval_service.event_bus, "_deliver", deliver)
+
+
+def _block(hub):
+    return hub.dispatch(hub.body(BLOCK, target=dict(BLOCK_TARGET), parameters={})).json()
+
+
+def _only_approval(hub):
+    [approval] = hub.state.approval_service.queue.list_approvals()
+    return approval
+
+
+def _deny_only_approval(hub):
+    hub.state.approval_service.deny(_only_approval(hub)["approval_id"], step_up_token=hub.step_up())
+
+
+def test_containment_denied_while_connecting_is_not_sent(hub, monkeypatch):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    dispatcher = hub.state.command_dispatcher
+    make_client = dispatcher._client_factory
+
+    class SlowToOpen:
+        async def __aenter__(self):
+            _deny_only_approval(hub)
+            self.client = make_client()
+            return await self.client.__aenter__()
+
+        async def __aexit__(self, *exc):
+            return await self.client.__aexit__(*exc)
+
+    monkeypatch.setattr(dispatcher, "_client_factory", SlowToOpen)
+    doc = _block(hub)
+    assert doc["status"] == "denied"
+    assert doc["error"] == "approval denied before the command was sent"
+    assert provider.envelopes == []
+    assert "forwarded" not in [e["event"] for e in hub.command(doc["command_id"])["events"]]
+
+
+def test_containment_denied_while_it_runs_is_reverted_after_it_ran(hub, monkeypatch):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    _listens_for_reverts(hub, monkeypatch, "aegissiem")
+    reverts = _reverts(hub, monkeypatch)
+    reverts_when_done = []
+
+    async def slow_block(ctx):
+        _deny_only_approval(hub)
+        await asyncio.sleep(0.05)       # the first revert goes out while the block is still being made
+        reverts_when_done.append(len(reverts))
+        return {"blocked": True}
+
+    provider.receiver.register(BLOCK, "contain", slow_block)
+    doc = _block(hub)
+    assert doc["status"] == "completed"
+    assert reverts_when_done == [1]
+    assert len(reverts) == 2
+    assert reverts[1]["command_id"] == doc["command_id"]
+    assert (reverts[1]["provider"], reverts[1]["status"]) == ("aegissiem", "denied")
+    assert hub.command(doc["command_id"])["events"][-1]["event"] == "revert_repeated"
+
+
+def test_containment_the_provider_refused_withdraws_its_approval(hub, monkeypatch):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    reverts = _reverts(hub, monkeypatch)
+    provider.engine.freeze(initiated_by="test")
+    doc = _block(hub)
+    assert doc["status"] == "denied"
+    approval = _only_approval(hub)
+    assert (approval["status"], approval["reverted"]) == ("withdrawn", False)
+    assert hub.command(doc["command_id"])["events"][-1]["event"] == "approval_withdrawn"
+    hub.state.approval_service.expire_due(now=time.time() + 7 * 86400)
+    assert _only_approval(hub)["status"] == "withdrawn"
+    assert reverts == [] and hub.state.approval_service.reverted_events == []
+    assert hub.approve(doc["approval_id"]).status_code == 409
+
+
+def test_containment_with_an_unknown_outcome_keeps_its_approval(hub):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+
+    async def breaks(ctx):
+        raise RuntimeError("lost the router halfway")
+
+    provider.receiver.register(BLOCK, "contain", breaks)
+    doc = _block(hub)
+    assert (doc["status"], doc["outcome_unknown"]) == ("failed", True)
+    assert _only_approval(hub)["status"] == "pending"
+
+
+def test_containment_that_reports_a_failure_keeps_its_approval(hub):
+    """A handler can fail after changing something, so its approval still leads to a revert."""
+    from ecosystem_hub import CommandFailed
+
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+
+    async def fails(ctx):
+        raise CommandFailed("blocked on one router of two")
+
+    provider.receiver.register(BLOCK, "contain", fails)
+    doc = _block(hub)
+    assert (doc["status"], doc["outcome_unknown"]) == ("failed", False)
+    assert _only_approval(hub)["status"] == "pending"
+
+
+def test_a_refused_retry_keeps_the_approval_of_a_command_that_may_have_run(hub):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    working = hub.state.command_dispatcher._client_factory
+
+    class Answerless(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            raise httpx.ReadTimeout("simulated", request=request)
+
+    hub.state.command_dispatcher._client_factory = lambda: httpx.AsyncClient(transport=Answerless())
+    try:
+        assert _block(hub)["outcome_unknown"] is True
+    finally:
+        hub.state.command_dispatcher._client_factory = working
+    provider.engine.freeze(initiated_by="test")
+    assert _block(hub)["status"] == "denied"
+    assert _only_approval(hub)["status"] == "pending"
+
+
+def test_command_record_does_not_hold_the_providers_address(hub):
+    hub.add_verified_provider("aegissiem", INSPECT, "investigate")
+    doc = hub.pending()
+    hub.approve(doc["approval_id"])
+    [sent] = [e for e in hub.command(doc["command_id"])["events"] if e["event"] == "forwarded"]
+    assert sent["detail"] == {"provider": "aegissiem"}
+
+
+def test_a_retry_without_a_provider_keeps_the_approval_of_a_command_that_may_have_run(hub):
+    hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    dispatcher = hub.state.command_dispatcher
+    working = dispatcher._client_factory
+
+    class Answerless(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            raise httpx.ReadTimeout("simulated", request=request)
+
+    dispatcher._client_factory = lambda: httpx.AsyncClient(transport=Answerless())
+    try:
+        assert _block(hub)["outcome_unknown"] is True
+    finally:
+        dispatcher._client_factory = working
+    services = dispatcher._services
+    dispatcher._services = type("NoProvider", (), {"get": staticmethod(lambda name: None)})()
+    try:
+        assert _block(hub)["status"] == "provider_unavailable"
+    finally:
+        dispatcher._services = services
+    assert _only_approval(hub)["status"] == "pending"
+
+
+# ---- a revert that could not be delivered is kept until it is ------------------
+
+
+class _FlakyBus:
+    """Fails for the named subscribers, or raises, until told otherwise."""
+
+    def __init__(self, *, failing=(), raises=False):
+        self.failing, self.raises, self.sent = set(failing), raises, []
+
+    async def publish(self, envelope, *, only=None):
+        if self.raises:
+            raise RuntimeError("bus down")
+        self.sent.append((envelope, only))
+        return {"delivered": 1, "failed": len(self.failing), "failed_subscribers": sorted(self.failing)}
+
+
+def _closed_containment(svc):
+    rec = svc.queue.request_approval(
+        requester_service="ai_for_survival", actor="t", action=BLOCK, action_class="contain",
+        target=dict(BLOCK_TARGET), async_containment=True, on_deny="revert", ttl_seconds=1,
+        revert_plan={"action": "undo"},
+    )
+    svc.command_lookup = lambda approval_id: ("CMD1", "aegissiem")
+    svc.expire_due(now=time.time() + 60)     # no event loop here, so nothing can be sent yet
+    return svc.queue.get(rec["approval_id"])
+
+
+@pytest.mark.parametrize("trouble", [{"raises": True}, {"failing": ["aegissiem"]}])
+def test_failed_repeat_is_retried_until_delivered(tmp_path, trouble):
+    bus = _FlakyBus(**trouble)
+    svc = _approval_service(tmp_path, bus)
+    record = _closed_containment(svc)
+    delivered = []
+    svc.on_revert_delivered = delivered.append
+
+    assert asyncio.run(svc.repeat_revert(record)) is False
+    asyncio.run(svc.retry_reverts())
+    assert delivered == []
+
+    bus.raises, bus.failing = False, set()
+    asyncio.run(svc.retry_reverts())
+    assert [r["approval_id"] for r in delivered] == [record["approval_id"]]
+    assert bus.sent[-1][1] == {"aegissiem"}, "a retry must not bother the other subscribers"
+    count = len(bus.sent)
+    asyncio.run(svc.retry_reverts())
+    assert len(bus.sent) == count
+
+
+def test_undelivered_revert_survives_a_restart(tmp_path):
+    record = _closed_containment(_approval_service(tmp_path, _FlakyBus()))
+    bus = _FlakyBus()
+    restarted = _approval_service(tmp_path, bus)
+    restarted.command_lookup = lambda approval_id: ("CMD1", "aegissiem")
+    asyncio.run(restarted.retry_reverts())
+    assert [e.data["approval_id"] for e, _ in bus.sent] == [record["approval_id"]]
+
+
+def test_another_subscribers_failure_does_not_count_against_the_provider(tmp_path):
+    bus = _FlakyBus(failing=["dashboard"])
+    svc = _approval_service(tmp_path, bus)
+    record = _closed_containment(svc)
+    assert asyncio.run(svc.repeat_revert(record)) is True
+    count = len(bus.sent)
+    asyncio.run(svc.retry_reverts())
+    assert len(bus.sent) == count
+
+
+def test_a_newer_revert_is_not_cleared_by_an_older_delivery(tmp_path):
+    """The older one may have reached the provider before the containment took effect."""
+    bus = _FlakyBus()
+    svc = _approval_service(tmp_path, bus)
+    record = _closed_containment(svc)
+
+    async def overlap():
+        release = asyncio.Event()
+        send = bus.publish
+
+        async def slow(envelope, *, only=None):
+            await release.wait()
+            return await send(envelope, only=only)
+
+        bus.publish = slow
+        older = asyncio.create_task(svc.retry_reverts())
+        await asyncio.sleep(0)
+
+        async def broken(envelope, *, only=None):
+            raise RuntimeError("bus down")
+
+        bus.publish = broken
+        assert await svc.repeat_revert(record) is False
+        bus.publish = send
+        release.set()
+        await older
+
+    asyncio.run(overlap())
+    count = len(bus.sent)
+    asyncio.run(svc.retry_reverts())
+    assert len(bus.sent) == count + 1
+
+
+def test_sweep_retries_undelivered_reverts(tmp_path):
+    bus = _FlakyBus()
+    svc = _approval_service(tmp_path, bus)
+    _closed_containment(svc)
+    svc._sweep_interval = 0.01
+
+    async def run():
+        await svc.start()
+        for _ in range(100):
+            if bus.sent:
+                break
+            await asyncio.sleep(0.01)
+        await svc.stop()
+
+    asyncio.run(run())
+    assert len(bus.sent) == 1
+
+
+def test_command_record_says_when_the_repeated_revert_was_delivered(hub, monkeypatch):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    service = hub.state.approval_service
+    bus = _FlakyBus(raises=True)
+    monkeypatch.setattr(service, "event_bus", bus)
+
+    async def slow_block(ctx):
+        _deny_only_approval(hub)
+        await asyncio.sleep(0.05)
+        return {"blocked": True}
+
+    provider.receiver.register(BLOCK, "contain", slow_block)
+    doc = _block(hub)
+    assert doc["status"] == "completed"
+
+    def names():
+        return [e["event"] for e in hub.command(doc["command_id"])["events"]]
+
+    assert names()[-1] == "revert_repeat_failed" and "revert_repeated" not in names()
+    bus.raises = False
+    asyncio.run(service.retry_reverts())
+    assert names()[-1] == "revert_repeated"
+
+
+@pytest.mark.asyncio
+async def test_event_bus_names_who_failed_and_can_send_to_one_subscriber(monkeypatch):
+    from types import SimpleNamespace
+
+    from events.event_bus import EventBus
+    from events.schemas import EventEnvelope
+
+    subs = [SimpleNamespace(name=n, webhook_url=f"http://{n}.test") for n in ("aegissiem", "dashboard")]
+    bus = EventBus(registry=SimpleNamespace(get_subscribers=lambda t: subs), hmac_secret="x" * 40)
+    asked = []
+
+    async def deliver(event, url, name):
+        asked.append(name)
+        return name != "dashboard"
+
+    monkeypatch.setattr(bus, "_deliver", deliver)
+    event = EventEnvelope(type="containment.reverted", source="registry", data={})
+    assert (await bus.publish(event))["failed_subscribers"] == ["dashboard"]
+    asked.clear()
+    result = await bus.publish(event, only={"aegissiem"})
+    assert asked == ["aegissiem"] and result["failed_subscribers"] == []
+
+
+@pytest.mark.parametrize("first_send", [True, False])
+def test_a_revert_waits_for_a_provider_that_is_gone(tmp_path, first_send):
+    """Nobody to deliver to is not a delivery: the provider may register again."""
+    bus = _FlakyBus()
+    svc = _approval_service(tmp_path, bus)
+    record = _closed_containment(svc)
+    send, subscribers = bus.publish, []
+
+    async def publish(envelope, *, only=None):
+        return {**await send(envelope, only=only), "subscribers": list(subscribers)}
+
+    bus.publish = publish
+    delivered = []
+    svc.on_revert_delivered = delivered.append
+    if first_send:
+        assert asyncio.run(svc.repeat_revert(record)) is False
+    else:
+        asyncio.run(svc.retry_reverts())
+    assert delivered == []
+    subscribers.append("aegissiem")
+    asyncio.run(svc.retry_reverts())
+    assert len(delivered) == 1
