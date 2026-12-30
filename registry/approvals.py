@@ -77,7 +77,14 @@ class ApprovalService:
                 logger.debug("command_lookup failed for %s: %r", approval_id, exc)
         return {"command_id": None, "provider": None}
 
-    async def _broadcast_revert(self, approval_record: dict[str, Any]) -> None:
+    async def repeat_revert(self, approval_record: dict[str, Any]) -> None:
+        """Publish the revert once more, for a containment that was still running at the first one.
+
+        Providers treat a second revert as nothing left to do. People are not notified again.
+        """
+        await self._publish_revert(approval_record)
+
+    async def _publish_revert(self, approval_record: dict[str, Any]) -> None:
         if self.event_bus is not None:
             try:
                 from events.schemas import EventEnvelope
@@ -96,7 +103,10 @@ class ApprovalService:
                     )
                 )
             except Exception as exc:
-                logger.debug("Failed publishing containment.reverted event: %r", exc)
+                logger.warning("Failed publishing containment.reverted event: %r", exc)
+
+    async def _broadcast_revert(self, approval_record: dict[str, Any]) -> None:
+        await self._publish_revert(approval_record)
 
         if self.notification_router is not None:
             try:
@@ -227,6 +237,11 @@ class ApprovalService:
             step_up_token=step_up_token,
             note=note,
         )
+
+    def withdraw(self, approval_id: str, *, note: str = "") -> bool:
+        """Close a pending approval that nobody needs to answer: what it was for did not happen."""
+        self.expire_due()
+        return self.queue.withdraw(approval_id, note=note)
 
     @property
     def reverted_events(self) -> list[dict[str, Any]]:

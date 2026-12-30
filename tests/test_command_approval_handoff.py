@@ -1,6 +1,7 @@
 """An approval granted in a dashboard executes the stored command, after re-evaluation."""
 from __future__ import annotations
 
+import asyncio
 import time
 
 import httpx
@@ -416,3 +417,147 @@ def test_hub_wires_command_lookup_from_the_command_store(hub):
     assert doc["status"] == "completed" and doc["approval_id"]
     assert hub.state.approval_service.command_lookup(doc["approval_id"]) == (doc["command_id"], "aegissiem")
     assert hub.state.approval_service.command_lookup("no-such-approval") is None
+
+
+# ---- provisional containment whose approval closes, or that never runs --------
+
+BLOCK = "containment.block_ip"
+BLOCK_TARGET = {"scope": "local", "identifier": "203.0.113.9"}
+
+
+def _reverts(hub, monkeypatch):
+    """The containment.reverted events the hub publishes from now on."""
+    seen = []
+    publish = hub.state.approval_service.event_bus.publish
+
+    async def record(envelope):
+        if envelope.type == "containment.reverted":
+            seen.append(envelope.data)
+        return await publish(envelope)
+
+    monkeypatch.setattr(hub.state.approval_service.event_bus, "publish", record)
+    return seen
+
+
+def _block(hub):
+    return hub.dispatch(hub.body(BLOCK, target=dict(BLOCK_TARGET), parameters={})).json()
+
+
+def _only_approval(hub):
+    [approval] = hub.state.approval_service.queue.list_approvals()
+    return approval
+
+
+def _deny_only_approval(hub):
+    hub.state.approval_service.deny(_only_approval(hub)["approval_id"], step_up_token=hub.step_up())
+
+
+def test_containment_denied_while_connecting_is_not_sent(hub, monkeypatch):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    dispatcher = hub.state.command_dispatcher
+    make_client = dispatcher._client_factory
+
+    class SlowToOpen:
+        async def __aenter__(self):
+            _deny_only_approval(hub)
+            self.client = make_client()
+            return await self.client.__aenter__()
+
+        async def __aexit__(self, *exc):
+            return await self.client.__aexit__(*exc)
+
+    monkeypatch.setattr(dispatcher, "_client_factory", SlowToOpen)
+    doc = _block(hub)
+    assert doc["status"] == "denied"
+    assert doc["error"] == "approval denied before the command was sent"
+    assert provider.envelopes == []
+    assert "forwarded" not in [e["event"] for e in hub.command(doc["command_id"])["events"]]
+
+
+def test_containment_denied_while_it_runs_is_reverted_after_it_ran(hub, monkeypatch):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    reverts = _reverts(hub, monkeypatch)
+    reverts_when_done = []
+
+    async def slow_block(ctx):
+        _deny_only_approval(hub)
+        await asyncio.sleep(0.05)       # the first revert goes out while the block is still being made
+        reverts_when_done.append(len(reverts))
+        return {"blocked": True}
+
+    provider.receiver.register(BLOCK, "contain", slow_block)
+    doc = _block(hub)
+    assert doc["status"] == "completed"
+    assert reverts_when_done == [1]
+    assert len(reverts) == 2
+    assert reverts[1]["command_id"] == doc["command_id"]
+    assert (reverts[1]["provider"], reverts[1]["status"]) == ("aegissiem", "denied")
+    assert hub.command(doc["command_id"])["events"][-1]["event"] == "revert_repeated"
+
+
+def test_containment_the_provider_refused_withdraws_its_approval(hub, monkeypatch):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    reverts = _reverts(hub, monkeypatch)
+    provider.engine.freeze(initiated_by="test")
+    doc = _block(hub)
+    assert doc["status"] == "denied"
+    approval = _only_approval(hub)
+    assert (approval["status"], approval["reverted"]) == ("withdrawn", False)
+    assert hub.command(doc["command_id"])["events"][-1]["event"] == "approval_withdrawn"
+    hub.state.approval_service.expire_due(now=time.time() + 7 * 86400)
+    assert _only_approval(hub)["status"] == "withdrawn"
+    assert reverts == [] and hub.state.approval_service.reverted_events == []
+    assert hub.approve(doc["approval_id"]).status_code == 409
+
+
+def test_containment_with_an_unknown_outcome_keeps_its_approval(hub):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+
+    async def breaks(ctx):
+        raise RuntimeError("lost the router halfway")
+
+    provider.receiver.register(BLOCK, "contain", breaks)
+    doc = _block(hub)
+    assert (doc["status"], doc["outcome_unknown"]) == ("failed", True)
+    assert _only_approval(hub)["status"] == "pending"
+
+
+def test_containment_that_reports_a_failure_keeps_its_approval(hub):
+    """A handler can fail after changing something, so its approval still leads to a revert."""
+    from ecosystem_hub import CommandFailed
+
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+
+    async def fails(ctx):
+        raise CommandFailed("blocked on one router of two")
+
+    provider.receiver.register(BLOCK, "contain", fails)
+    doc = _block(hub)
+    assert (doc["status"], doc["outcome_unknown"]) == ("failed", False)
+    assert _only_approval(hub)["status"] == "pending"
+
+
+def test_a_refused_retry_keeps_the_approval_of_a_command_that_may_have_run(hub):
+    provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    working = hub.state.command_dispatcher._client_factory
+
+    class Answerless(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            raise httpx.ReadTimeout("simulated", request=request)
+
+    hub.state.command_dispatcher._client_factory = lambda: httpx.AsyncClient(transport=Answerless())
+    try:
+        assert _block(hub)["outcome_unknown"] is True
+    finally:
+        hub.state.command_dispatcher._client_factory = working
+    provider.engine.freeze(initiated_by="test")
+    assert _block(hub)["status"] == "denied"
+    assert _only_approval(hub)["status"] == "pending"
+
+
+def test_command_record_does_not_hold_the_providers_address(hub):
+    hub.add_verified_provider("aegissiem", INSPECT, "investigate")
+    doc = hub.pending()
+    hub.approve(doc["approval_id"])
+    [sent] = [e for e in hub.command(doc["command_id"])["events"] if e["event"] == "forwarded"]
+    assert sent["detail"] == {"provider": "aegissiem"}
