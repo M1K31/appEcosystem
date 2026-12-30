@@ -133,8 +133,8 @@ class ApprovalService:
         finally:
             self._sending.discard(approval_id)
         outcome = outcome or {}
-        if retry and holder not in outcome.get("subscribers", [holder]):
-            # Gone since the failure. Nobody to deliver to is not a delivery; wait for its return.
+        if holder not in outcome.get("subscribers", [holder]):
+            # Nobody to deliver to is not a delivery; wait until it is back.
             return False
         if holder in outcome.get("failed_subscribers", ()):
             logger.warning("%s did not receive the revert of approval %s; it will be retried", holder, approval_id)

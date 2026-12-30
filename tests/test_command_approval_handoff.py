@@ -439,6 +439,17 @@ def _reverts(hub, monkeypatch):
     return seen
 
 
+def _listens_for_reverts(hub, monkeypatch, name):
+    """Subscribe the provider to reverts, as a real one is, and accept what it is sent."""
+    service = hub.state.registry.get(name)
+    service.webhook_url, service.subscriptions = f"http://{name}.test/webhook", ["containment.reverted"]
+
+    async def deliver(event, url, subscriber):
+        return True
+
+    monkeypatch.setattr(hub.state.approval_service.event_bus, "_deliver", deliver)
+
+
 def _block(hub):
     return hub.dispatch(hub.body(BLOCK, target=dict(BLOCK_TARGET), parameters={})).json()
 
@@ -476,6 +487,7 @@ def test_containment_denied_while_connecting_is_not_sent(hub, monkeypatch):
 
 def test_containment_denied_while_it_runs_is_reverted_after_it_ran(hub, monkeypatch):
     provider = hub.add_verified_provider("aegissiem", BLOCK, "contain")
+    _listens_for_reverts(hub, monkeypatch, "aegissiem")
     reverts = _reverts(hub, monkeypatch)
     reverts_when_done = []
 
@@ -751,11 +763,12 @@ async def test_event_bus_names_who_failed_and_can_send_to_one_subscriber(monkeyp
     assert asked == ["aegissiem"] and result["failed_subscribers"] == []
 
 
-def test_a_retry_waits_for_a_provider_that_is_gone(tmp_path):
+@pytest.mark.parametrize("first_send", [True, False])
+def test_a_revert_waits_for_a_provider_that_is_gone(tmp_path, first_send):
     """Nobody to deliver to is not a delivery: the provider may register again."""
     bus = _FlakyBus()
     svc = _approval_service(tmp_path, bus)
-    _closed_containment(svc)
+    record = _closed_containment(svc)
     send, subscribers = bus.publish, []
 
     async def publish(envelope, *, only=None):
@@ -764,7 +777,10 @@ def test_a_retry_waits_for_a_provider_that_is_gone(tmp_path):
     bus.publish = publish
     delivered = []
     svc.on_revert_delivered = delivered.append
-    asyncio.run(svc.retry_reverts())
+    if first_send:
+        assert asyncio.run(svc.repeat_revert(record)) is False
+    else:
+        asyncio.run(svc.retry_reverts())
     assert delivered == []
     subscribers.append("aegissiem")
     asyncio.run(svc.retry_reverts())
