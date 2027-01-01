@@ -103,3 +103,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -t appecosystem-registry:ci .
+      - name: Start the image and wait for it to answer
+        # A build succeeds even when a module the Hub imports at startup was not
+        # copied into the image.
+        run: |
+          docker run -d --name hub -p 8500:8500 \
+            -e ECOSYSTEM_HMAC_SECRET="$(openssl rand -hex 32)" appecosystem-registry:ci
+          for _ in $(seq 30); do
+            curl -fsS http://127.0.0.1:8500/health && exit 0
+            sleep 1
+          done
+          docker logs hub
+          exit 1

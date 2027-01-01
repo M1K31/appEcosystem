@@ -9,6 +9,7 @@ only be yanked, never replaced).
 from pathlib import Path
 
 import pytest
+import yaml
 
 try:  # tomllib is stdlib from 3.11; CI still runs 3.10.
     import tomllib
@@ -26,8 +27,16 @@ DISTRIBUTIONS = {
     "appecosystem-auth": REPO / "auth/python/pyproject.toml",
     "appecosystem-client": REPO / "packages/ecosystem-client/pyproject.toml",
     "appecosystem-ai": REPO / "packages/ecosystem-ai/pyproject.toml",
+    "appecosystem-policy": REPO / "packages/ecosystem-policy/pyproject.toml",
+    "appecosystem-hub": REPO / "packages/ecosystem-hub/pyproject.toml",
+    "appecosystem-compute": REPO / "packages/ecosystem-compute/pyproject.toml",
+    "appecosystem-voice": REPO / "packages/ecosystem-voice/pyproject.toml",
     "appecosystem": REPO / "pyproject.toml",
 }
+
+# Published without classifiers and project links. Add them with the next version
+# of each, so that a published version keeps matching this checkout.
+WITHOUT_LINKS = {"appecosystem-policy", "appecosystem-compute", "appecosystem-voice"}
 
 REQUIRED_FIELDS = (
     "name",
@@ -48,7 +57,8 @@ def _project(path: Path) -> dict:
 
 @pytest.mark.parametrize("dist_name,path", sorted(DISTRIBUTIONS.items()))
 def test_metadata_is_complete(dist_name, path):
-    missing = [f for f in REQUIRED_FIELDS if f not in _project(path)]
+    known = {"classifiers", "urls"} if dist_name in WITHOUT_LINKS else set()
+    missing = [f for f in REQUIRED_FIELDS if f not in _project(path) and f not in known]
     assert not missing, f"{dist_name} is missing PyPI metadata: {missing}"
 
 
@@ -66,6 +76,73 @@ def test_readme_file_exists(dist_name, path):
     readme = _project(path)["readme"]
     name = readme if isinstance(readme, str) else readme.get("file", "")
     assert (path.parent / name).is_file(), f"{dist_name}: {name} not found"
+
+
+def _ecosystem_floors(dist_name) -> dict:
+    """The appecosystem packages a distribution requires -> their lowest version."""
+    deps = _project(DISTRIBUTIONS[dist_name])["dependencies"]
+    return dict(d.split(">=", 1) for d in deps if d.startswith("appecosystem-"))
+
+
+def _version(text) -> tuple:
+    return tuple(int(part) for part in text.split("."))
+
+
+@pytest.mark.parametrize("dist_name", sorted(DISTRIBUTIONS))
+def test_required_versions_exist_in_this_checkout(dist_name):
+    """A floor above the version being released cannot be installed from PyPI."""
+    for required, floor in _ecosystem_floors(dist_name).items():
+        version = _project(DISTRIBUTIONS[required])["version"]
+        assert _version(version) >= _version(floor), f"{required} {version} < {floor}"
+
+
+def _publish_jobs() -> tuple:
+    """publish.yml's jobs, and distribution name -> (job id, environment)."""
+    workflow = yaml.safe_load((REPO / ".github/workflows/publish.yml").read_text())
+    published = {}
+    for job_id, job in workflow["jobs"].items():
+        for row in job.get("strategy", {}).get("matrix", {}).get("include", [{}]):
+            for step in job["steps"]:
+                if "gh-action-pypi-publish" not in step.get("uses", ""):
+                    continue
+                folder, environment = step["with"]["packages-dir"], job["environment"]
+                for key, value in row.items():
+                    folder = folder.replace("${{ matrix.%s }}" % key, value)
+                    environment = environment.replace("${{ matrix.%s }}" % key, value)
+                assert job["permissions"]["id-token"] == "write", job_id
+                published[folder.removeprefix("dist/").replace("_", "-")] = (job_id, environment)
+    return workflow["jobs"], published
+
+
+def test_a_tagged_release_publishes_every_package():
+    """hub, policy, compute and voice were once missing here, so a tag could
+    publish an umbrella whose requirements were not on PyPI."""
+    in_repo = {
+        _project(path)["name"]
+        for pattern in ("pyproject.toml", "auth/*/pyproject.toml", "packages/*/pyproject.toml")
+        for path in REPO.glob(pattern)
+    }
+    _, published = _publish_jobs()
+    assert set(published) == in_repo == set(DISTRIBUTIONS)
+    environments = {name: environment for name, (_, environment) in published.items()}
+    assert environments == {
+        name: "pypi-" + (name.removeprefix("appecosystem").lstrip("-") or "umbrella")
+        for name in DISTRIBUTIONS
+    }
+
+
+@pytest.mark.parametrize("dist_name", sorted(DISTRIBUTIONS))
+def test_a_package_is_published_after_what_it_requires(dist_name):
+    jobs, published = _publish_jobs()
+    earlier, pending = set(), [published[dist_name][0]]
+    while pending:
+        needs = jobs[pending.pop()].get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        earlier.update(needs)
+        pending.extend(needs)
+    assert "build" in earlier
+    for required in _ecosystem_floors(dist_name):
+        assert published[required][0] in earlier, f"{required} may be published after {dist_name}"
 
 
 def test_client_declares_its_auth_dependency():
