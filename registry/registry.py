@@ -133,7 +133,11 @@ class ServiceRegistry:
             data = {
                 name: record.model_dump() for name, record in self._services.items()
             }
-            path.write_text(json.dumps(data, indent=2, default=str))
+            # Replaced in one step: a hub stopped half-way through a save must not
+            # come back to a file it cannot read, with every registration gone.
+            partial = path.with_name(path.name + ".tmp")
+            partial.write_text(json.dumps(data, indent=2, default=str))
+            os.replace(partial, path)
         except Exception as e:
             logger.error(f"Failed to persist registry: {e}")
 

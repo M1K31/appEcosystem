@@ -130,3 +130,17 @@ class TestPersistence:
         assert record is not None
         assert record.name == "svc"
         assert record.status == HealthStatus.HEALTHY
+
+    def test_a_save_cut_short_keeps_the_last_good_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "registry.json"
+        reg = ServiceRegistry(persistence_path=str(path))
+        reg.register(ServiceRegistration(name="first", port=9001, subscriptions=["a.*"]))
+
+        def killed_half_way(self, text, *args, **kwargs):
+            with open(self, "w") as f:
+                f.write(text[: len(text) // 2])
+            raise OSError("disk full")
+
+        monkeypatch.setattr(type(path), "write_text", killed_half_way)
+        reg.register(ServiceRegistration(name="second", port=9002))
+        assert ServiceRegistry(persistence_path=str(path)).get("first").subscriptions == ["a.*"]
