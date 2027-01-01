@@ -1279,6 +1279,10 @@ def _register_static_projects(reg: ServiceRegistry) -> None:
                     key, base / rel_path,
                 )
                 continue
+            # Loaded from before the restart. The config knows nothing of what the app
+            # registered itself (where it takes events, and which), and dropping that
+            # would lose every event until the app's next registration.
+            saved = reg.get(key)
             try:
                 reg.register(
                     ServiceRegistration(
@@ -1287,7 +1291,14 @@ def _register_static_projects(reg: ServiceRegistry) -> None:
                         port=proj["port"],
                         health_endpoint=proj.get("health_endpoint", "/health"),
                         priority=proj.get("priority", 0),
-                        metadata={"stack": proj.get("stack", ""), "description": proj.get("description", "")},
+                        metadata={
+                            **(saved.metadata if saved else {}),
+                            "stack": proj.get("stack", ""),
+                            "description": proj.get("description", ""),
+                        },
+                        webhook_url=saved.webhook_url if saved else None,
+                        subscriptions=saved.subscriptions if saved else [],
+                        resources=saved.resources if saved else {},
                         static=True,
                     )
                 )

@@ -99,6 +99,36 @@ class TestStaticSubsetTolerance:
         assert "present_app" in names
         assert "absent_app" not in names  # not installed here -> not pre-registered
 
+    def test_restart_keeps_what_an_app_registered(self, tmp_path, monkeypatch):
+        """The config sets an app's address; its event subscriptions come only from the app itself."""
+        from registry.app import _register_static_projects
+        from registry.models import HealthStatus, ServiceRegistration
+        from registry.registry import ServiceRegistry
+
+        (tmp_path / "Here").mkdir()
+        config = tmp_path / "ecosystem.yaml"
+        config.write_text("ecosystem: {base_path: '%s'}\nprojects:\n"
+                          "  here: {path: Here, port: 9100, stack: flask, priority: 3}\n" % tmp_path)
+        monkeypatch.setenv("ECOSYSTEM_CONFIG", str(config))
+        monkeypatch.delenv("ECOSYSTEM_REGISTER_ALL_STATIC", raising=False)
+        saved = str(tmp_path / "registry.json")
+        before = ServiceRegistry(persistence_path=saved)
+        before.register(ServiceRegistration(
+            name="here", port=9000, webhook_url="http://localhost:9000/webhook",
+            subscriptions=["containment.reverted"], resources={"ram_gb": 16}, metadata={"version": "1.2"},
+        ))
+        before.update_health("here", HealthStatus.HEALTHY)
+
+        after = ServiceRegistry(persistence_path=saved)
+        _register_static_projects(after)
+        assert [s.name for s in after.get_subscribers("containment.reverted")] == ["here"]
+        record = after.get("here")
+        assert record.webhook_url == "http://localhost:9000/webhook" and record.resources == {"ram_gb": 16}
+        assert record.metadata == {"version": "1.2", "stack": "flask", "description": ""}
+        # The config still decides the rest, and the app's health is checked again.
+        assert (record.port, record.priority, record.static) == (9100, 3, True)
+        assert record.status == HealthStatus.UNKNOWN
+
     def test_register_all_override_includes_absent(self, tmp_path, monkeypatch):
         from registry.app import _register_static_projects
         from registry.registry import ServiceRegistry
